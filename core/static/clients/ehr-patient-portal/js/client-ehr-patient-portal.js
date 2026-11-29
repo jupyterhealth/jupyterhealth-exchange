@@ -273,7 +273,7 @@ async function eppSearchBrands(jheToken, query) {
 
 // Launch the Epic SMART authorize against the selected hospital's FHIR base URL (iss) and client id (both EhrBrand-specific, since each brand is its own vendor app-store registration); fhir-client.js discovers the authorize/token endpoints from {iss}/.well-known/smart-configuration, so no per-hospital endpoint config is needed.
 function eppAuthorizeWithIss(clientId, scope, iss) {
-  FHIR.oauth2.authorize({
+  return FHIR.oauth2.authorize({
     iss: iss,
     clientId: clientId,
     scope: scope,
@@ -348,7 +348,7 @@ function eppRenderBrandResults(container, results, onSelect) {
   return results.length;
 }
 
-// Connect step: the hospital picker; picking a row launches the SMART authorize against that hospital.
+// Connect step: pick a hospital and scopes, then start SMART authorization.
 pfClient.connect = async (source) => {
   eppStoreSourceId(source.id);
   pfRender("t-connect", { rail: pfRail(1) });
@@ -363,19 +363,32 @@ pfClient.connect = async (source) => {
     eppStoreBrandLocationId(row.id);
     picker.container.hidden = true;
     const scopePicker = document.getElementById("scope-picker");
+    const continueButton = document.getElementById("scope-picker-continue");
+    const errorMessage = document.getElementById("scope-picker-error");
+    let authorizing = false;
     scopePicker.hidden = false;
     eppRenderScopePicker(
       document.getElementById("scope-picker-list"),
-      document.getElementById("scope-picker-continue"),
+      continueButton,
       row,
-      (acceptedScopes) => {
-        eppStoreAcceptedScopes(acceptedScopes);
-        const scope = [CONSTANTS.EHR_PATIENT_PORTAL_BASE_SCOPES].concat(acceptedScopes).join(" ");
-        eppAuthorizeWithIss(row.ehrClientId, scope, row.fhirBaseUrl);
+      async (acceptedScopes) => {
+        if (authorizing) return;
+        authorizing = true;
+        errorMessage.textContent = "";
+        try {
+          eppStoreAcceptedScopes(acceptedScopes);
+          const scope = [CONSTANTS.EHR_PATIENT_PORTAL_BASE_SCOPES].concat(acceptedScopes).join(" ");
+          await eppAuthorizeWithIss(row.ehrClientId, scope, row.fhirBaseUrl);
+        } catch (error) {
+          console.error("EHR Patient Portal authorization failed:", error);
+          errorMessage.textContent = "We couldn't connect to your healthcare organization. Try again.";
+        } finally {
+          authorizing = false;
+        }
       }
     );
     // The clicked row is now hidden, so move focus into the checklist that replaced it.
-    (scopePicker.querySelector("input[type=checkbox]") || document.getElementById("scope-picker-continue")).focus();
+    (scopePicker.querySelector("input[type=checkbox]") || continueButton).focus();
   };
   // A slower earlier response must not overwrite the current query's results or count.
   let searchSeq = 0;
