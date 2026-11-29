@@ -4,6 +4,7 @@ import re
 
 import pytest
 from django.template.loader import render_to_string
+from django.urls import reverse
 
 PAGES = [
     "/accounts/login/",
@@ -63,7 +64,8 @@ def test_account_pages_announce_client_errors_and_name_the_logo(db, client):
     assert f'alt="{site_title}"' in html
 
 
-def test_verify_email_done_uses_the_accounts_layout(db, client):
-    html = client.get("/accounts/verify_email_done").content.decode()
+def test_verify_email_done_uses_the_accounts_layout_and_links_to_login(db, client):
+    html = client.get(reverse("verify_email_done")).content.decode()
     assert re.search(r"<title>.* - Verify Email</title>", html)
     assert '<h1 class="h3 mb-3 fw-normal">Check Your Email</h1>' in html
+    assert f'<a href="{reverse("login")}">Back to Log In</a>' in html
