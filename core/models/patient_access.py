@@ -1,0 +1,81 @@
+"""The server-side EHR pull's two tables: a pending hospital sign-in, and a pull.
+
+Each row keeps the engine's model as JSON (`body`, the one source of truth for its shape;
+``patient_access.core.models``) beside the columns that are queried, joined or secret: the
+patient (a real foreign key, so the record goes when the patient goes), the status and lease for
+claiming, the failure cause an operator filters on, the encrypted secrets.
+"""
+
+from __future__ import annotations
+
+import uuid
+
+from django.db import models
+
+from patient_access.core.models import JobStatus
+from patient_access.core.vocab import FailureCause
+
+
+def new_job_id() -> str:
+    return uuid.uuid4().hex
+
+
+class PatientAccessAuthAttempt(models.Model):
+    """One pending hospital sign-in, from the redirect to the return. Single use; purged a day
+    after it expires. The `state` is a live secret until the callback spends it, so it never
+    appears on an admin page."""
+
+    state = models.CharField(primary_key=True, max_length=64)
+    patient = models.ForeignKey("Patient", on_delete=models.CASCADE, related_name="patient_access_attempts")
+    code_verifier_enc = models.TextField()  # the PKCE verifier, encrypted
+    body = models.JSONField()  # the AuthAttempt, minus the verifier
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField(db_index=True)
+    used_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        verbose_name = "patient access sign-in attempt"
+        ordering = ["-created_at"]
+
+    def __str__(self) -> str:
+        return f"sign-in attempt for patient {self.patient_id}"
+
+
+class PatientAccessJob(models.Model):
+    """One pull, from the callback to the end of delivery, and its record afterwards."""
+
+    id = models.CharField(primary_key=True, max_length=32, default=new_job_id)
+    patient = models.ForeignKey("Patient", on_delete=models.CASCADE, related_name="patient_access_jobs")
+    # The hospital connection the pull is recorded under, and the data source the pull is for.
+    # The record survives either being deleted.
+    fhir_source = models.ForeignKey(
+        "FhirSource", on_delete=models.SET_NULL, null=True, blank=True, related_name="patient_access_jobs"
+    )
+    data_source = models.ForeignKey(
+        "DataSource", on_delete=models.SET_NULL, null=True, blank=True, related_name="patient_access_jobs"
+    )
+    status = models.CharField(max_length=20, db_index=True, choices=[(s.value, s.value) for s in JobStatus])
+    failure_cause = models.CharField(
+        max_length=20, null=True, blank=True, choices=[(c.value, c.value) for c in FailureCause]
+    )
+    body = models.JSONField()  # the Job, minus its credentials
+    credentials_enc = models.TextField(blank=True, default="")  # the hospital token and the pull's key, encrypted
+    working_dir = models.CharField(max_length=200, null=True, blank=True)  # the pull's folder; null once deleted
+    retry_at = models.DateTimeField(null=True, blank=True)  # not before this does a worker pick the job up again
+    created_at = models.DateTimeField()
+    updated_at = models.DateTimeField(auto_now=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    # The runner's lease: written only by claim / renew / release, never by save.
+    lease_owner = models.CharField(max_length=200, null=True, blank=True)
+    lease_expires_at = models.DateTimeField(null=True, blank=True)
+    # Runs that raised out of the pipeline. Kept on the row, not in the body, so it counts even
+    # when the body is what fails to load; the runner ends the job after MAX_CRASHES.
+    crashes = models.PositiveSmallIntegerField(default=0)
+
+    class Meta:
+        verbose_name = "patient access pull"
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["status", "lease_expires_at"], name="core_pa_job_status_lease")]
+
+    def __str__(self) -> str:
+        return f"pull {self.id} ({self.status})"

@@ -18,6 +18,8 @@ from core.models import (
     ObservationIdentifier,
     Organization,
     Patient,
+    PatientAccessAuthAttempt,
+    PatientAccessJob,
     PatientIdentifier,
     PatientInvitation,
     PatientOrganization,
@@ -336,3 +338,74 @@ class EhrBrandLocationAdmin(admin.ModelAdmin):
     search_fields = ("name", "city", "state", "postal_code", "brand__name")
     list_filter = ("state",)
     raw_id_fields = ("brand",)
+
+
+# --- USCDI Patient Access: read-only pages, so an operator can see a pull's state and failures
+# without the database. Rows are read through the engine's job model, not as raw JSON, so the pages
+# show what the code means. A running pull cannot be deleted (its worker would lose it mid-pull),
+# and sign-in attempts are listed without their `state`, which is a live single-use secret until
+# the callback spends it: no column, no change page and no bulk actions, since each of those would
+# put it in the HTML.
+
+
+class _PatientAccessReadOnly(admin.ModelAdmin):
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+
+def _pull(row):
+    """The row as the engine's job, or None when the row no longer loads."""
+    from pydantic import ValidationError
+
+    from core.patient_access.stores import OrmJobStore
+
+    try:
+        return OrmJobStore.view(row)
+    except ValidationError:
+        return None
+
+
+@admin.register(PatientAccessJob)
+class PatientAccessJobAdmin(_PatientAccessReadOnly):
+    list_display = ("id", "status", "failure_cause", "patient", "brand", "deliveries", "created_at", "finished_at")
+    list_filter = ("status", "failure_cause")
+    search_fields = ("id", "patient__id")
+    exclude = ("credentials_enc",)
+    readonly_fields = ("failure",)
+
+    def has_delete_permission(self, request, obj=None):
+        """Django's own permission check, narrowed: never a pull that is still running."""
+        from patient_access.core.models import JobStatus
+
+        return super().has_delete_permission(request, obj) and (obj is None or JobStatus(obj.status).terminal)
+
+    @admin.display(description="health system")
+    def brand(self, obj):
+        job = _pull(obj)
+        return job.source.brand_name if job else ""
+
+    @admin.display(description="deliveries")
+    def deliveries(self, obj):
+        job = _pull(obj)
+        return ", ".join(f"{d.backend.value}: {d.status.value} ({d.attempts})" for d in job.deliveries) if job else ""
+
+    @admin.display(description="failure")
+    def failure(self, obj):
+        job = _pull(obj)
+        if job is None:
+            return "(the row could not be read as a pull)"
+        if job.failure is None:
+            return ""
+        return f"{job.failure} [{job.failure_kind.value}]" if job.failure_kind else job.failure
+
+
+@admin.register(PatientAccessAuthAttempt)
+class PatientAccessAuthAttemptAdmin(_PatientAccessReadOnly):
+    list_display = ("patient", "created_at", "expires_at", "used_at")
+    list_display_links = None  # no change page: its URL would carry the state
+    actions = None  # no bulk-action checkboxes: their values are the rows' keys, the states
+    search_fields = ("patient__id",)
+    exclude = ("code_verifier_enc", "state")
