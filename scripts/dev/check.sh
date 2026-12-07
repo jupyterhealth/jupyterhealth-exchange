@@ -2,7 +2,8 @@
 # Run the main checks in containers (docker-compose.test.yml), without changing any
 # files. Needs only Docker and git. Exits non-zero if any check fails.
 #
-#   scripts/dev/check.sh           lint, format, migrations, backend tests, frontend tests
+#   scripts/dev/check.sh           lint, format, types and layering of patient_access/, migrations,
+#                                  backend tests, frontend tests
 #   scripts/dev/check.sh --quick   skip the test suites
 #
 # Not run here: pre-commit's trailing-whitespace, end-of-file and zizmor hooks. To run
@@ -67,6 +68,10 @@ ruff_on_python_files() {
 run "ruff check" ruff_on_python_files check
 run "ruff format" ruff_on_python_files format --check
 run "missing migrations" in_runner python manage.py makemigrations --check --dry-run
+# The patient access engine (patient_access/) is typed strictly and layered; see [tool.mypy] and
+# [tool.importlinter] in pyproject.toml. JHE itself is not checked by either.
+run "patient_access types" in_runner python -m mypy
+run "patient_access layering" in_runner lint-imports
 
 if [ "$quick" = 0 ]; then
     run "backend tests" scripts/dev/test.sh

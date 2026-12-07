@@ -64,7 +64,8 @@ jobs:
 
       - name: Run Django tests
         run: |
-          uv run pytest -vx tests/backend/
+          # patient_access/tests/ is the EHR pull engine's own suite (no database)
+          uv run pytest -vx tests/backend/ patient_access/tests/
 
       - name: install coverage.py
         # needed for codecov

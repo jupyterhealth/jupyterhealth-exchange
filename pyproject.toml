@@ -27,6 +27,9 @@ dependencies = [
     "ipython",
     "boto3",
     "omh-shim==2.2.0",
+    # The patient access pull's working directory encrypts with cryptography's Fernet and
+    # Cobblestone; a direct dependency rather than one that arrives through pyjwt[crypto].
+    "cryptography>=50",
 ]
 
 [dependency-groups]
@@ -38,6 +41,11 @@ dev = [
     "pytest-django",
     "pytest-cov",
     "pyyaml",
+    # The patient access engine's own tests and checks (patient_access/).
+    "hypothesis",
+    "mypy",
+    "import-linter",
+    "types-requests",
 ]
 
 [tool.uv]
@@ -73,3 +81,41 @@ select = [
 exclude = [
     "migrations",
 ]
+
+# The patient_access package (the server-side EHR pull's engine) is typed and checked strictly
+# with mypy and layered with import-linter, both run by scripts/dev/check.sh. JHE itself is not
+# checked. Neither is in CI yet.
+[tool.mypy]
+python_version = "3.11"
+plugins = ["pydantic.mypy"]
+files = ["patient_access"]
+exclude = ["patient_access/tests/"]
+strict = true
+warn_unreachable = true
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
+init_typed = true
+warn_required_dynamic_aliases = true
+
+[tool.importlinter]
+root_packages = ["patient_access"]
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "the engine's core depends on nothing else in the package"
+type = "forbidden"
+source_modules = ["patient_access.core"]
+forbidden_modules = ["patient_access.spool", "patient_access.dispatch", "patient_access.testing"]
+
+[[tool.importlinter.contracts]]
+name = "the engine does not use Django"
+type = "forbidden"
+source_modules = ["patient_access"]
+forbidden_modules = ["django", "rest_framework", "core", "jhe"]
+
+[[tool.importlinter.contracts]]
+name = "the engine's core does not use boto3"
+type = "forbidden"
+source_modules = ["patient_access.core", "patient_access.spool"]
+forbidden_modules = ["boto3", "botocore"]
