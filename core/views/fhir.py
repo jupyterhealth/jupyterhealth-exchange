@@ -24,6 +24,7 @@ The FHIR bundle batch endpoint (POST at the base, e.g. ``FHIR/R5/``) remains ser
 
 import logging
 import uuid
+from enum import StrEnum
 
 from django.core.exceptions import BadRequest as DjangoBadRequest
 from django.core.exceptions import PermissionDenied as DjangoPermissionDenied
@@ -224,27 +225,7 @@ class ObservationHandler(MappedResourceHandler):
         return FHIRObservationSerializer().to_representation(instance)
 
     def create(self, data):
-        # Only the OMH/IEEE path reaches here (the view routes other-coded Observations to aux).
-        observation = Observation.fhir_create(data, self.user)
-        logger.debug("created observation: %s", observation)
-
-        # Return a minimal FHIR-compliant response for the patient path (avoids re-rendering
-        # the full search/serializer for the single just-created row).
-        if self.user.is_patient():
-            obs = Observation.objects.select_related("subject_patient", "codeable_concept").get(pk=observation.id)
-            return {
-                "resourceType": "Observation",
-                "id": str(obs.id),
-                "status": "final",
-                "meta": {"lastUpdated": obs.last_updated.isoformat() if obs.last_updated else None},
-                "subject": {"reference": f"Patient/{obs.subject_patient_id}"},
-                "code": {
-                    "coding": [{"system": obs.codeable_concept.coding_system, "code": obs.codeable_concept.coding_code}]
-                },
-            }
-
-        fhir_observation = Observation.fhir_search(self.user.id, resource_id=observation.id).first()
-        return self.serialize(fhir_observation)
+        return create_observation(data, self.user)
 
     def update(self, fhir_id, data, partial=False):
         observation = self._authorized_instance(fhir_id)
@@ -264,6 +245,35 @@ class ObservationHandler(MappedResourceHandler):
             return Observation.objects.select_related("subject_patient", "codeable_concept").get(pk=fhir_id)
         except (Observation.DoesNotExist, ValueError, TypeError):
             raise NotFound(f"{self.resource_type}/{fhir_id} not found.")
+
+
+def create_observation(data, user):
+    """Create an OMH / IEEE 1752 Observation on the mapped model as ``user``; returns the FHIR resource.
+
+    Only the OMH/IEEE path reaches here (the create routing sends other-coded Observations to
+    aux). ``Observation.fhir_create`` authorizes the subject and, for a patient's own upload,
+    checks consent.
+    """
+    observation = Observation.fhir_create(data, user)
+    logger.debug("created observation: %s", observation)
+
+    # Return a minimal FHIR-compliant response for the patient path (avoids re-rendering
+    # the full search/serializer for the single just-created row).
+    if user.is_patient():
+        obs = Observation.objects.select_related("subject_patient", "codeable_concept").get(pk=observation.id)
+        return {
+            "resourceType": "Observation",
+            "id": str(obs.id),
+            "status": "final",
+            "meta": {"lastUpdated": obs.last_updated.isoformat() if obs.last_updated else None},
+            "subject": {"reference": f"Patient/{obs.subject_patient_id}"},
+            "code": {
+                "coding": [{"system": obs.codeable_concept.coding_system, "code": obs.codeable_concept.coding_code}]
+            },
+        }
+
+    fhir_observation = Observation.fhir_search(user.id, resource_id=observation.id).first()
+    return FHIRObservationSerializer().to_representation(fhir_observation)
 
 
 # Mapped resources use the generic handler unless they need custom behavior.
@@ -332,22 +342,9 @@ class AuxResourceHandler:
         # source, which must therefore be known before the body is validated.
         data = _camelized(data)
         _, fhir_source = self._write_context(data)
-        data, upstream_id = _extract_upstream_id(self.resource_type, data, fhir_source)
+        data, upstream_id = extract_upstream_id(self.resource_type, data, fhir_source)
         validate_fhir_resource(self.resource_type, data)
         return self.serialize(create_aux_resource(self.resource_type, data, fhir_source, upstream_id=upstream_id))
-
-    def import_resource(self, data):
-        """Create ``data``, or overwrite the record already stored for its upstream id under this source.
-
-        Only the R4 import calls this; a plain FHIR create goes through ``create`` and is refused
-        with 409 for a record already stored. Returns ``(serialized resource, created)``.
-        """
-        data = _camelized(data)
-        _, fhir_source = self._write_context(data)
-        data, upstream_id = _extract_upstream_id(self.resource_type, data, fhir_source)
-        validate_fhir_resource(self.resource_type, data)
-        instance, created = import_aux_resource(self.resource_type, data, fhir_source, upstream_id=upstream_id)
-        return self.serialize(instance), created
 
     def update(self, fhir_id, data, partial=False):
         camel = _camelized(data)
@@ -405,6 +402,16 @@ def resolve_fhir_source_context(request, user, resource=None):
     access token (patient users) or from the source's patient (non-patient users). Naming no
     source at all -> 400; unknown source -> 400; a source the user may not use -> 403.
     """
+    fhir_source = source_for_write(request, resource)
+    return authorize_source_write(user, fhir_source), fhir_source
+
+
+def source_for_write(request, resource=None):
+    """The FhirSource a write names: the ``X-JHE-FHIR-Source-ID`` header, else the body's ``meta.source``.
+
+    Naming no source at all -> 400; an unknown source -> 400. Whether the user may use it is
+    ``authorize_source_write``.
+    """
     source_id = request.headers.get(FHIR_SOURCE_ID_HEADER) or _source_id_from_body(resource)
     if not source_id:
         raise DRFValidationError(
@@ -412,10 +419,13 @@ def resolve_fhir_source_context(request, user, resource=None):
             f"header or set the resource's meta.source to '{JHE_FHIR_SOURCE_BASE}/<id>'."
         )
     try:
-        fhir_source = FhirSource.objects.select_related("patient").get(pk=source_id)
+        return FhirSource.objects.select_related("patient").get(pk=source_id)
     except (FhirSource.DoesNotExist, ValueError, TypeError):
         raise DRFValidationError(f"FhirSource '{source_id}' does not exist.")
 
+
+def authorize_source_write(user, fhir_source):
+    """The patient a write under ``fhir_source`` by ``user`` is for, or ``PermissionDenied``."""
     if user.is_patient():
         # Patient users are scoped to themselves via the access token; the source must be theirs.
         own = user.get_patient()
@@ -423,7 +433,7 @@ def resolve_fhir_source_context(request, user, resource=None):
             raise DRFPermissionDenied("Current user is not a Patient.")
         if fhir_source.patient_id != own.id:
             raise DRFPermissionDenied("The FhirSource does not belong to the current user.")
-        return own, fhir_source
+        return own
 
     # Non-patient (practitioner): derive the patient from the source, with org-sharing authz
     # plus the "patient.manage_data" permission -- organization membership alone is not enough
@@ -434,7 +444,7 @@ def resolve_fhir_source_context(request, user, resource=None):
         raise DRFPermissionDenied("Current user does not have access to this FhirSource's patient.")
     if not Patient.practitioner_can_manage_data(user, fhir_source.patient_id):
         raise DRFPermissionDenied("Current user's role does not include permission to manage this Patient's data.")
-    return fhir_source.patient, fhir_source
+    return fhir_source.patient
 
 
 def _aux_body(data):
@@ -442,7 +452,7 @@ def _aux_body(data):
     return {key: value for key, value in dict(data).items() if key != "resourceType"}
 
 
-def _extract_upstream_id(resource_type, data, fhir_source):
+def extract_upstream_id(resource_type, data, fhir_source):
     """Move the upstream record's ``id`` out of the body and into an ``identifier``.
 
     On a FHIR create the logical ``id`` is the server's to assign and the client's is ignored, so
@@ -507,7 +517,7 @@ def _persist_aux(instance, resource_type, body, fhir_source, upstream_id=None):
     # the stored body on a PATCH), so only capture it as the upstream id when it differs from the
     # pk -- otherwise an update would clobber the real upstream id with our own UUID. On a
     # create the id has already been moved out of the body into an identifier by
-    # _extract_upstream_id and arrives here as ``upstream_id``.
+    # extract_upstream_id and arrives here as ``upstream_id``.
     incoming_id = upstream_id or body.get("id")
     if incoming_id and incoming_id != str(instance.pk):
         instance.fhir_resource_id = incoming_id
@@ -631,6 +641,24 @@ def import_aux_resource(resource_type, data, fhir_source, upstream_id=None):
 # ---------------------------------------------------------------------------
 
 
+class Store(StrEnum):
+    """Where a create lands: the mapped Django model or the general FhirAuxResource store."""
+
+    MAPPED = "mapped"
+    AUX = "aux"
+
+
+def create_store(resource_type, data):
+    """The store a create of ``data`` (FHIR camelCase) lands in, or None when the type allows no create."""
+    criteria = mapped_criteria(resource_type)
+    # The code criteria routes a writable mapped resource between the model and aux.
+    if "create" in mapped_interactions(resource_type) and (criteria is None or matches_criteria(data, criteria)):
+        return Store.MAPPED
+    if "create" in aux_interactions(resource_type):
+        return Store.AUX
+    return None
+
+
 class _ConfigError(APIException):
     status_code = http_status.HTTP_500_INTERNAL_SERVER_ERROR
 
@@ -751,19 +779,14 @@ class FHIRResourceView(APIView):
         return handler.serialize(handler.read(fhir_id))
 
     def _create_store(self, resource, data):
-        """The store a create of ``data`` lands in: ``"mapped"`` or ``"aux"`` (refused otherwise)."""
-        criteria = mapped_criteria(resource)
-        # The code criteria routes a writable mapped resource between the model and aux.
-        if "create" in mapped_interactions(resource) and (
-            criteria is None or matches_criteria(_camelized(data), criteria)
-        ):
-            return "mapped"
-        if "create" in aux_interactions(resource):
-            return "aux"
-        self._refuse(resource, "create")
+        """The store a create of ``data`` lands in (refused when the type allows no create)."""
+        store = create_store(resource, _camelized(data))
+        if store is None:
+            self._refuse(resource, "create")
+        return store
 
     def _create(self, resource, data):
-        if self._create_store(resource, data) == "mapped":
+        if self._create_store(resource, data) is Store.MAPPED:
             return self._mapped_handler(resource).create(data)
         return self._aux_handler(resource).create(data)
 

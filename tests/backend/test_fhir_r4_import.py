@@ -668,6 +668,30 @@ def test_import_bundle_malformed_entry_fails_alone(api_client, patient, fhir_sou
     assert not statuses[1].startswith("2") and not statuses[2].startswith("2")
 
 
+@pytest.mark.parametrize("bad_type", [123, ["Condition"], {"a": 1}], ids=["number", "list", "object"])
+def test_import_bundle_entry_with_a_non_string_resource_type_fails_alone(api_client, patient, fhir_source, bad_type):
+    # The type is whatever the body said it was. One that is not a string is that entry's error,
+    # not the request's: the valid entry before it is already written.
+    good = {
+        "resourceType": "Condition",
+        "clinicalStatus": {
+            "coding": [{"system": "http://terminology.hl7.org/CodeSystem/condition-clinical", "code": "active"}]
+        },
+        "subject": {"reference": f"Patient/{patient.id}"},
+    }
+    bundle = {
+        "resourceType": "Bundle",
+        "type": "batch",
+        "entry": [{"resource": good}, {"resource": {"resourceType": bad_type}}],
+    }
+    r = api_client.post("/fhir-import/R4", bundle, **_src(fhir_source))
+    assert r.status_code == 200, r.text
+    entries = r.json()["entry"]
+    assert entries[0]["response"]["status"] == "201 Created"
+    assert entries[1]["response"]["status"].startswith(("400", "404")), entries[1]
+    assert FhirAuxResource.objects.filter(fhir_source=fhir_source).count() == 1
+
+
 def test_import_bundle_honors_per_entry_meta_source(api_client, patient, fhir_source):
     # No header: each entry names its source via meta.source — the request-level gate must
     # defer instead of 400ing with advice the bundle route then refuses to honor.
@@ -884,7 +908,7 @@ def test_pull_list_fixture_coverage_matches_client():
 
 @pytest.mark.parametrize("resource_type", sorted(_MINIMAL_PULL_R4))
 def test_every_pulled_type_converts_to_valid_r5(resource_type):
-    from core.views.fhir_import import _enrich_r5
+    from core.services.fhir_import import _enrich_r5
 
     r5 = transform_to_r5(resource_type, _MINIMAL_PULL_R4[resource_type])
     _enrich_r5(resource_type, r5)
