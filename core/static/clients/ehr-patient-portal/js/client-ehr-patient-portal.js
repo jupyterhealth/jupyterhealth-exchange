@@ -272,6 +272,12 @@ async function eppSearchBrands(jheToken, query) {
 }
 
 // Launch the Epic SMART authorize against the selected hospital's FHIR base URL (iss) and client id (both EhrBrand-specific, since each brand is its own vendor app-store registration); fhir-client.js discovers the authorize/token endpoints from {iss}/.well-known/smart-configuration, so no per-hospital endpoint config is needed.
+// The scope a sign-in asks for: the plumbing scopes every connection needs, the vendor row's own extras (EhrVendor.extra_scopes; Epic: profile), then the record types the patient chose. Space-separated, each token once.
+function eppSignInScopes(baseScopes, extraScopes, acceptedScopes) {
+  const tokens = [baseScopes || "", extraScopes || ""].join(" ").split(/\s+/).filter(Boolean).concat(acceptedScopes || []);
+  return tokens.filter((token, i) => tokens.indexOf(token) === i).join(" ");
+}
+
 function eppAuthorizeWithIss(clientId, scope, iss) {
   FHIR.oauth2.authorize({
     iss: iss,
@@ -370,7 +376,7 @@ pfClient.connect = async (source) => {
       row,
       (acceptedScopes) => {
         eppStoreAcceptedScopes(acceptedScopes);
-        const scope = [CONSTANTS.EHR_PATIENT_PORTAL_BASE_SCOPES].concat(acceptedScopes).join(" ");
+        const scope = eppSignInScopes(CONSTANTS.EHR_PATIENT_PORTAL_BASE_SCOPES, row.extraScopes, acceptedScopes);
         eppAuthorizeWithIss(row.ehrClientId, scope, row.fhirBaseUrl);
       }
     );
@@ -541,6 +547,7 @@ if (typeof window !== "undefined") {
   window.EHR_PATIENT_PORTAL_PULLS = EHR_PATIENT_PORTAL_PULLS;
   window.eppSearchBrands = eppSearchBrands;
   window.eppAuthorizeWithIss = eppAuthorizeWithIss;
+  window.eppSignInScopes = eppSignInScopes;
   window.eppRenderBrandResults = eppRenderBrandResults;
   window.eppRenderScopePicker = eppRenderScopePicker;
   window.eppSavePatientIdentifier = eppSavePatientIdentifier;

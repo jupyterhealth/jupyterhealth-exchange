@@ -72,9 +72,10 @@ def test_brands_returns_facilities_with_brand_and_base_url(seeded_brands, patien
     assert row["brandName"] == "Mount Sinai"
     assert row["fhirBaseUrl"] == "https://sinai.example.org/FHIR/R4"
     assert "addressText" in row and "facilityName" in row
-    # ehrClientId/supportedScopes come from the brand's vendor, not the brand itself.
+    # ehrClientId/supportedScopes and the sign-in settings come from the brand's vendor, not the brand itself.
     assert row["ehrClientId"] == "epic-vendor-client-id"
     assert row["supportedScopes"] == "patient/Patient.read"
+    assert row["skipTypeChecklist"] is False and row["extraScopes"] == ""
 
 
 def test_brands_filter_by_query_matches_facility_name(seeded_brands, patient_client):

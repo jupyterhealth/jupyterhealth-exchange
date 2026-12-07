@@ -14,6 +14,7 @@ from django.utils.crypto import get_random_string
 from faker import Faker
 from oauth2_provider.models import get_application_model
 
+from core.management.commands.import_ehr_brands import DEFAULT_SAMPLE as EHR_BRANDS_SAMPLE
 from core.models import (
     JHE_FHIR_SOURCE_BASE,
     ClientDataSource,
@@ -549,9 +550,9 @@ class Command(BaseCommand):
         StudyScopeRequest.objects.create(study=lifespan_study_bp_hr, scope_code=code_fhir_star)
 
         # Seed EHR hospital brands so the EHR Patient Portal hospital picker (#489) has data to
-        # search out of the box. Uses the curated sample bundle; production imports the
-        # full Epic file via `manage.py import_ehr_brands --file <download>`.
-        call_command("import_ehr_brands", stdout=io.StringIO())
+        # search out of the box. Uses the curated sample bundle (Epic's public sandbox and two
+        # customers); production imports the full Epic file the same way, from its download.
+        call_command("import_ehr_brands", "--file", EHR_BRANDS_SAMPLE, "--epic", stdout=io.StringIO())
         self.seed_ehr_vendor_sandbox_config()
 
         ll_patient_pete = self.create_user_with_profile("ll_patient_peter@example.com", user_type="patient")
