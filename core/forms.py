@@ -20,6 +20,8 @@ class UserRegistrationForm(forms.ModelForm):
         # case-insensitive
         requested_code = self.data.get("joincode", "").lower()
         cleaned["joincode"] = requested_code
+        if not requested_code:
+            raise forms.ValidationError("Your Invite Code is invalid")
         # lookup invite code in db
         try:
             InviteCode.objects.get(code=requested_code, enabled=True)

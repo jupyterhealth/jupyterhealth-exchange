@@ -19,6 +19,12 @@ def migrate_invite_setting(apps, schema_editor):
         log.debug("No invite code setting to migrate")
         return
 
+    if not invite_code_setting.value_string:
+        # don't migrate an empty value
+        invite_code_setting.delete()
+        log.debug("Deleting empty invite code setting")
+        return
+
     log.info("Migrating invite code %s", invite_code_setting)
     invite_code = InviteCode.objects.create(
         code=invite_code_setting.value_string.lower(),
@@ -111,7 +117,7 @@ class Migration(migrations.Migration):
                         verbose_name="ID",
                     ),
                 ),
-                ("code", models.CharField(unique=True)),
+                ("code", models.CharField(min_length=3, unique=True)),
                 ("enabled", models.BooleanField(default=True)),
                 ("created", models.DateTimeField(auto_now=True)),
                 ("label", models.CharField()),

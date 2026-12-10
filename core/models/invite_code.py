@@ -4,7 +4,7 @@ from .practitioner import PractitionerOrganization
 
 
 class InviteCode(models.Model):
-    code = models.CharField(unique=True)
+    code = models.CharField(min_length=3, unique=True)
     enabled = models.BooleanField(default=True)
     created = models.DateTimeField(auto_now=True)
     label = models.CharField()
