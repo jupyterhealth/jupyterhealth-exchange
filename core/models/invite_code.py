@@ -1,10 +1,11 @@
+from django.core.validators import MinLengthValidator
 from django.db import models
 
 from .practitioner import PractitionerOrganization
 
 
 class InviteCode(models.Model):
-    code = models.CharField(min_length=3, unique=True)
+    code = models.CharField(unique=True, validators=[MinLengthValidator(3)])
     enabled = models.BooleanField(default=True)
     created = models.DateTimeField(auto_now=True)
     label = models.CharField()

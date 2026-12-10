@@ -117,7 +117,7 @@ class Migration(migrations.Migration):
                         verbose_name="ID",
                     ),
                 ),
-                ("code", models.CharField(min_length=3, unique=True)),
+                ("code", models.CharField(unique=True)),
                 ("enabled", models.BooleanField(default=True)),
                 ("created", models.DateTimeField(auto_now=True)),
                 ("label", models.CharField()),
