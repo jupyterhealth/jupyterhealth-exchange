@@ -7,7 +7,7 @@ from urllib.parse import urlparse
 from django.core.management.utils import get_random_secret_key
 from dotenv import load_dotenv
 
-JHE_VERSION = "v0.0.14"
+JHE_VERSION = "v0.0.15"
 
 """
 Django settings for jhe project.
@@ -22,8 +22,10 @@ https://docs.djangoproject.com/en/5.0/ref/settings/
 """
 
 
-# Load environment variables from .env file
-load_dotenv()
+# Load environment variables from .env file. The docker compose stack sets JHE_IGNORE_DOTENV:
+# it bind-mounts the repo, so a .env meant for running on the host would otherwise leak in.
+if os.getenv("JHE_IGNORE_DOTENV", "").strip().lower() not in ("1", "true", "yes"):
+    load_dotenv()
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -75,6 +77,14 @@ CSRF_TRUSTED_ORIGINS = [SITE_URL]
 # https://stackoverflow.com/questions/62047354/build-absolute-uri-with-https-behind-reverse-proxy
 USE_X_FORWARDED_HOST = True
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+
+# HTTP Strict Transport Security, sent by SecurityMiddleware on HTTPS responses only. Off (0)
+# unless a deployment sets it; a deployment behind an HTTPS-only load balancer sets
+# SECURE_HSTS_SECONDS=31536000. Subdomains are included only when asked, since the value also
+# binds every other host under the domain.
+SECURE_HSTS_SECONDS = int(os.getenv("SECURE_HSTS_SECONDS", "0"))
+SECURE_HSTS_INCLUDE_SUBDOMAINS = os.getenv("SECURE_HSTS_INCLUDE_SUBDOMAINS", "").strip().lower() in ("1", "true", "yes")
+SECURE_HSTS_PRELOAD = False
 
 INSTALLED_APPS = [
     "core.apps.CoreConfig",

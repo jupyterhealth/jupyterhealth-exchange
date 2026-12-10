@@ -66,7 +66,7 @@ jobs:
       API_PORT: 8000
       OW_URL: http://localhost:8000
       # Must match the omh-shim pin in JHE's pyproject.toml.
-      OMH_SHIM_VERSION: "2.1.0"
+      OMH_SHIM_VERSION: "2.2.0"
     steps:
       # When called from another repo, a bare checkout would fetch the CALLER,
       # not JHE, and tests/contract/ would be missing. job.workflow_repository /
@@ -87,7 +87,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python for the contract harness
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
 
