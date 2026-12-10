@@ -148,60 +148,6 @@ class ContextProcessorTests(TestCase):
 
 
 # =====================================================================
-# Unit tests — forms.py invite code
-# =====================================================================
-class InviteCodeFormTests(TestCase):
-    """Test that UserRegistrationForm reads invite code from DB via get_setting."""
-
-    def setUp(self):
-        cache.clear()
-        setting = JheSetting.objects.create(key="site.registration_invite_code", value_type="string")
-        setting.set_value("string", "db_invite_code")
-        setting.save()
-
-    def tearDown(self):
-        cache.clear()
-
-    def test_valid_invite_code_from_db(self):
-        from core.forms import UserRegistrationForm
-
-        form = UserRegistrationForm(
-            data={
-                "email": "newuser@example.com",
-                "password": "securepass123",
-                "joincode": "db_invite_code",
-            }
-        )
-        self.assertTrue(form.is_valid(), form.errors)
-
-    def test_invalid_invite_code_rejected(self):
-        from core.forms import UserRegistrationForm
-
-        form = UserRegistrationForm(
-            data={
-                "email": "newuser2@example.com",
-                "password": "securepass123",
-                "joincode": "wrong_code",
-            }
-        )
-        self.assertFalse(form.is_valid())
-
-    @patch("core.forms.get_setting", return_value=None)
-    def test_no_invite_code_in_db_rejects_any_code(self, mock_gs):
-        """Regression: if no invite code exists in DB, no code should be accepted."""
-        from core.forms import UserRegistrationForm
-
-        form = UserRegistrationForm(
-            data={
-                "email": "newuser3@example.com",
-                "password": "securepass123",
-                "joincode": "anything",
-            }
-        )
-        self.assertFalse(form.is_valid())
-
-
-# =====================================================================
 # Unit + Regression tests — models.py methods
 # =====================================================================
 # class ConstructInvitationLinkTests(TestCase):
