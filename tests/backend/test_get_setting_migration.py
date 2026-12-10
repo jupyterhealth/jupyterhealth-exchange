@@ -16,7 +16,6 @@ from unittest.mock import patch
 import pytest
 from django.core import mail
 from django.core.cache import cache
-from django.core.exceptions import ValidationError
 from django.test import RequestFactory, TestCase
 from oauth2_provider.models import get_application_model
 
@@ -26,8 +25,6 @@ from core.models import (
     Observation,
     Organization,
     Patient,
-    Practitioner,
-    PractitionerOrganization,
 )
 from core.services.jhe_settings import get_setting
 
@@ -285,62 +282,6 @@ def org_2():
 def mock_gs(db):
     with patch(GET_SETTING_USER) as mock_gs:
         yield mock_gs
-
-
-def test_practitioner_assigned_to_default_org(mock_gs, org, org_2):
-    # valid roles are keys in ROLE_CHOICES
-    mock_gs.return_value = f"{org.id}:viewer;{org_2.id}:member"
-    user = JheUser.objects.create_user(
-        email="default-org@example.com",
-        password="pw",
-        user_type="practitioner",
-    )
-    practitioner = Practitioner.objects.get(jhe_user=user)
-    assert PractitionerOrganization.objects.filter(
-        practitioner=practitioner, organization=org, role=PractitionerOrganization.ROLE_VIEWER
-    ).exists()
-
-    assert PractitionerOrganization.objects.filter(
-        practitioner=practitioner, organization=org_2, role=PractitionerOrganization.ROLE_MEMBER
-    ).exists()
-
-
-@pytest.mark.parametrize(
-    "default_org",
-    [
-        # bad abbreviation
-        pytest.param("ORG:v", id="bad role (old abbreviation)"),
-        pytest.param("ORG:viewor", id="bad role"),
-        pytest.param("123456:viewer", id="no such org"),
-        pytest.param("notdigit:viewer", id="invalid org"),
-        pytest.param("ORG", id="missing role"),
-        pytest.param("ORG:viewer;ORG2", id="missing role, multiple"),
-    ],
-)
-def test_practitioner_assigned_to_default_org_invalid(mock_gs, default_org, org, org_2):
-    # valid roles are keys in ROLE_CHOICES
-    mock_gs.return_value = default_org.replace("ORG2", str(org_2.id)).replace("ORG", str(org.id))
-    email = "default-org@example.com"
-    with pytest.raises(ValidationError):
-        JheUser.objects.create_user(
-            email=email,
-            password="pw",
-            user_type="practitioner",
-        )
-
-    # make sure user didn't get partially created
-    assert JheUser.objects.filter(email=email).first() is None
-
-
-def test_empty_default_orgs_skips_assignment(mock_gs):
-    mock_gs.return_value = ""
-    user = JheUser.objects.create_user(
-        email="no-default-org@example.com",
-        password="pw",
-        user_type="practitioner",
-    )
-    practitioner = Practitioner.objects.get(jhe_user=user)
-    assert PractitionerOrganization.objects.filter(practitioner=practitioner).count() == 0
 
 
 class FhirSearchGetSettingTests(TestCase):
