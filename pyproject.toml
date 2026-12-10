@@ -47,6 +47,9 @@ package = false
 [tool.pytest.ini_options]
 DJANGO_SETTINGS_MODULE = "jhe.test_settings"
 addopts = "--cov=core --cov=jhe"
+# What a bare `pytest` at the repo root runs. mcp_server/, tests/contract/ and tests/smoke/
+# need their own environments and are run by path.
+testpaths = ["tests/backend"]
 markers = [
     "smoke: live deployment smoke tests (require --smoke-url)",
 ]

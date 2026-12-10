@@ -5,7 +5,7 @@
 # Own compose project and network, database in RAM with durability off: fast, and it can
 # never touch your dev data. `test-db` is left running between runs so pytest's
 # --reuse-db can skip migrations. Stop everything with:
-#   docker compose -f docker-compose.test.yml down
+#   docker compose -p jhe-test -f docker-compose.test.yml down
 
 name: jhe-test
 
@@ -17,17 +17,23 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: test_jhe_dev
+    labels:
+      # Set by scripts/dev/lib.sh. A change recreates this container, and so the database.
+      org.jupyterhealth.jhe.test-migrations: ${JHE_TEST_MIGRATIONS:-}
     tmpfs:
       - /var/lib/postgresql/data
     command: ["postgres", "-c", "fsync=off", "-c", "full_page_writes=off", "-c", "synchronous_commit=off"]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d test_jhe_dev"]
+      # Over TCP (-h): the image's first-start setup runs a temporary server on the unix
+      # socket only, and a socket check can pass before the real server is listening.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d test_jhe_dev"]
       interval: 1s
       timeout: 5s
       retries: 30
 
-  # Backend tests, the migrations check and ruff. Image = the app image (jhe-dev:local)
-  # plus the dev dependency group; scripts/dev/test.sh builds both when needed.
+  # Backend tests, the migrations check and ruff. Image = the app image, built from
+  # ./Dockerfile as jhe-test-base:local, plus the dev dependency group; scripts/dev/lib.sh
+  # builds both when needed.
   test-runner:
     build:
       # The Dockerfile copies nothing from its context, so keep the context tiny instead
