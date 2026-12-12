@@ -75,9 +75,9 @@ class GetSettingServiceTests(TestCase):
 
         # First call hits DB
         get_setting("cached.key")
-        # Change DB value directly
-        setting.set_value("string", "new_val")
-        setting.save()
+        # Change the row without firing post_save (a committed save() drops the cache entry, see
+        # core.signals.clear_jhe_setting_cache); a queryset update bypasses signals.
+        JheSetting.objects.filter(key="cached.key").update(value_string="new_val")
         # Second call should still return cached value
         self.assertEqual(get_setting("cached.key"), "cached_val")
 
