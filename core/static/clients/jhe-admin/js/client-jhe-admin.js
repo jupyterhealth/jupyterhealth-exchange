@@ -2538,7 +2538,12 @@ async function renderJheSettings(queryParams) {
     jheSettingRecord = await jheSettingRecordResponse.json();
   }
 
-  jheSettingRecord.valueTypeSelect = buildSelectOptions(CONSTANTS.JHE_SETTING_VALUE_TYPES);
+  // Preselect the row's own type; without it the form showed "string" for every row, and an
+  // edit that left the dropdown alone rewrote the row as a string.
+  jheSettingRecord.valueTypeSelect = buildSelectOptions(
+    CONSTANTS.JHE_SETTING_VALUE_TYPES,
+    jheSettingRecord.valueType
+  );
 
   Handlebars.registerPartial(
     "crudButton",
@@ -2572,7 +2577,8 @@ async function updateJheSetting(id) {
     value: document.getElementById("jheSettingValue").value || null,
   };
   const response = await apiRequest("PATCH", `jhe_settings/${id}`, jheSettingRecord);
-  if (response.ok) await navReturnFromCrud();
+  // apiRequest returns nothing after it has shown a 400 in the modal banner.
+  if (response && response.ok) await navReturnFromCrud();
 }
 
 async function deleteJheSetting(id) {

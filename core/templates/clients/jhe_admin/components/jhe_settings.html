@@ -50,7 +50,10 @@
             {{/if}}
           </td>
           <td>{{id}}</td>
-          <td>{{key}}</td>
+          <td>
+            {{key}}
+            {{#if helpText}}<br/><small class="text-muted">{{helpText}}</small>{{/if}}
+          </td>
           <td>{{valueType}}</td>
           <td>{{resolvedValue}}</td>
         </tr>
@@ -84,6 +87,7 @@
           ></button>
         </div>
         <div class="modal-body">
+          <div class="alert alert-warning validationError" style="display: none" role="alert"></div>
           <div class="container-fluid">
             {{#if delete}}
               <div class="alert alert-danger" role="alert">
@@ -141,7 +145,13 @@
                     class="form-control"
                     id="jheSettingValue"
                     value="{{jheSettingRecord.resolvedValue}}"
+                    {{#if jheSettingRecord.helpText}}aria-describedby="jheSettingHelp"{{/if}}
                   />
+                  {{#if jheSettingRecord.helpText}}
+                    <div class="form-text" id="jheSettingHelp">
+                      {{jheSettingRecord.helpText}} Example: <code>{{jheSettingRecord.example}}</code>
+                    </div>
+                  {{/if}}
                 </div>
               </fieldset>
             </form>
