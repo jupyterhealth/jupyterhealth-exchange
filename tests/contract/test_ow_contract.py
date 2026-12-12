@@ -7,18 +7,25 @@ convert each with omh-shim. A failure here means OW broke the contract JHE's
 ingest relies on - do not adopt the upstream change.
 
 Pure stdlib + requests + omh-shim; no Django. The workflow runs it with
---override-ini to disable JHE's Django pytest config.
+--override-ini to disable JHE's Django pytest config. Without the OW_*
+values (a local `pytest`, say) the tests skip instead of failing to load.
 """
 
 import os
 from datetime import UTC, datetime
 
+import pytest
 import requests
 from omh_shim import convert
 
-OW_URL = os.environ["OW_URL"].rstrip("/")
-OW_USER_ID = os.environ["OW_USER_ID"]
-OW_API_KEY = os.environ["OW_API_KEY"]
+OW_URL = os.environ.get("OW_URL", "").rstrip("/")
+OW_USER_ID = os.environ.get("OW_USER_ID", "")
+OW_API_KEY = os.environ.get("OW_API_KEY", "")
+
+pytestmark = pytest.mark.skipif(
+    not (OW_URL and OW_USER_ID and OW_API_KEY),
+    reason="needs OW_URL, OW_USER_ID and OW_API_KEY from the ow-contract workflow",
+)
 
 # Matches the value seeded by seed_ow.py.
 EXPECTED_VALUE = 72.5
