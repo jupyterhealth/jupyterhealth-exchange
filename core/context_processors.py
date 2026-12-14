@@ -8,7 +8,8 @@ from django.core.cache import cache
 from oauth2_provider.models import get_application_model
 
 from core.fhir.config import supported_resource_types
-from core.models import DataSource, EhrVendor, JheSetting, Organization
+from core.models import DataSource, EhrClientKey, EhrVendor, JheSetting, Organization
+from core.models.ehr_brand import CLIENT_TYPES as EHR_CLIENT_TYPES
 from core.permissions import ROLE_PERMISSIONS
 from core.services.jhe_settings import DEFAULT_CACHE_TTL, get_setting
 
@@ -86,6 +87,8 @@ def constants(request):
         "DATA_SOURCE_TYPES": json.dumps(DataSource.DATA_SOURCE_TYPES),
         "EHR_SUPPORTED_SCOPES": json.dumps(EhrVendor.SUPPORTED_SCOPES),
         "EHR_PATIENT_PORTAL_BASE_SCOPES": EhrVendor.BASE_SCOPES,
+        "EHR_CLIENT_TYPES": json.dumps(dict(EHR_CLIENT_TYPES)),
+        "EHR_CLIENT_KEY_ALGORITHMS": json.dumps(dict(EhrClientKey.ALGORITHMS)),
         "JHE_SETTING_VALUE_TYPES": json.dumps(JheSetting.JHE_SETTING_VALUE_TYPES),
         "ROLE_PERMISSIONS": json.dumps(ROLE_PERMISSIONS),
         "FHIR_RESOURCES": json.dumps(supported_resource_types()),

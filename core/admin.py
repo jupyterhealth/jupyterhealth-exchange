@@ -8,6 +8,7 @@ from core.models import (
     DataSourceSupportedScope,
     EhrBrand,
     EhrBrandLocation,
+    EhrClientKey,
     EhrVendor,
     FhirAuxResource,
     FhirSource,
@@ -320,13 +321,35 @@ class ClientDataSourceAdmin(admin.ModelAdmin):
 
 @admin.register(EhrVendor)
 class EhrVendorAdmin(admin.ModelAdmin):
-    list_display = ("name", "ehr_client_id", "skip_type_checklist", "extra_scopes", "id")
+    list_display = ("name", "ehr_client_id", "skip_type_checklist", "extra_scopes", "client_type", "id")
     search_fields = ("name",)
+
+
+@admin.register(EhrClientKey)
+class EhrClientKeyAdmin(admin.ModelAdmin):
+    """Read-only: keys are generated, imported and removed on the EHRs admin page. The encrypted
+    private key is never shown here."""
+
+    list_display = ("kid", "alg", "vendor", "brand", "has_private_key", "created")
+    list_filter = ("alg",)
+    search_fields = ("kid", "vendor__name", "brand__name")
+    exclude = ("private_key_encrypted",)
+    readonly_fields = ("vendor", "brand", "kid", "alg", "public_jwk", "has_private_key", "created")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    @admin.display(boolean=True, description="Private key held")
+    def has_private_key(self, obj):
+        return obj.has_private_key
 
 
 @admin.register(EhrBrand)
 class EhrBrandAdmin(admin.ModelAdmin):
-    list_display = ("name", "vendor", "fhir_base_url", "npi_type_2", "id")
+    list_display = ("name", "vendor", "fhir_base_url", "client_type_override", "npi_type_2", "id")
     search_fields = ("name", "fhir_base_url", "npi_type_2")
     list_filter = ("vendor",)
     raw_id_fields = ("vendor",)

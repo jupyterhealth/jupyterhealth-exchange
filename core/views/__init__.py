@@ -18,7 +18,7 @@ from .fhir import FHIRResourceView  # noqa
 
 from .data_source import DataSourceViewSet  # noqa
 
-from .ehr_vendor import EhrVendorViewSet  # noqa
+from .ehr_vendor import EhrBrandViewSet, EhrVendorViewSet  # noqa
 
 from .jhe_setting import JheSettingViewSet  # noqa
 

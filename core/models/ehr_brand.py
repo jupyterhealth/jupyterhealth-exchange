@@ -24,6 +24,18 @@ class SignInSettings(BaseModel):
         return normalize_scopes(value)
 
 
+# How JHE authenticates at an EHR's token endpoint. Confidential means SMART's
+# client-confidential-asymmetric: private_key_jwt assertions, checked against the JWK Set JHE
+# serves for the vendor (or for a brand that overrides it). Client secrets are not offered.
+# Configuration only for now: USCDI Patient Access still signs in as a public client.
+CLIENT_TYPE_PUBLIC = "public"
+CLIENT_TYPE_CONFIDENTIAL = "confidential"
+CLIENT_TYPES = [
+    (CLIENT_TYPE_PUBLIC, "Public client"),
+    (CLIENT_TYPE_CONFIDENTIAL, "Confidential client (JWKS)"),
+]
+
+
 class EhrVendor(models.Model):
     """
     An EHR vendor (e.g. Epic). JHE's OAuth client registration and supported scopes are
@@ -106,6 +118,13 @@ class EhrVendor(models.Model):
         help_text="Scopes requested in addition to openid fhirUser launch/patient, for an EHR whose sign-in or "
         "records need more (Epic: profile; Oracle Health: patient/Binary.read). Stored space-separated.",
     )
+    client_type = models.CharField(
+        max_length=16,
+        choices=CLIENT_TYPES,
+        default=CLIENT_TYPE_PUBLIC,
+        help_text="How JHE authenticates at the EHR's token endpoint. Confidential uses the vendor's JWK Set; "
+        "a brand can override it.",
+    )
     last_updated = models.DateTimeField(auto_now=True)
 
     @property
@@ -131,10 +150,24 @@ class EhrBrand(models.Model):
     fhir_version = models.CharField(null=True, blank=True)
     npi_type_2 = models.CharField(null=True, blank=True)
     logo_url = models.TextField(null=True, blank=True)  # reserved; Epic brands file has no logo
+    # Null: the vendor's client type and JWK Set apply. Set: this brand's own, for an organization
+    # whose registration differs from the vendor's (an Epic customer that does not use the app-level
+    # JWK Set URL). A confidential override uses the brand's own keys, never the vendor's.
+    client_type_override = models.CharField(
+        max_length=16,
+        choices=CLIENT_TYPES,
+        null=True,
+        blank=True,
+        help_text="Empty: use the vendor's client type. Confidential: this brand's own JWK Set.",
+    )
     last_updated = models.DateTimeField(auto_now=True)
 
     def __str__(self):
         return self.name or f"EhrBrand {self.pk}"
+
+    @property
+    def effective_client_type(self) -> str:
+        return self.client_type_override or self.vendor.client_type
 
 
 class EhrBrandLocation(models.Model):
@@ -161,3 +194,43 @@ class EhrBrandLocation(models.Model):
 
     def __str__(self):
         return self.name or f"EhrBrandLocation {self.pk}"
+
+
+class EhrClientKey(models.Model):
+    """
+    One key in the JWK Set JHE publishes for a vendor or for a brand that overrides its vendor:
+    exactly one of `vendor` and `brand` is set. `public_jwk` is what the JWK Set serves (public
+    members only). `private_key_encrypted` is the PEM private key under the PATIENT_ACCESS
+    encryption keys, set for a key JHE generated and empty for one an admin imported from a JWK Set
+    whose private key is held elsewhere. The private key is never served back by any API: it is
+    shown once, in the response to the request that generated it.
+    """
+
+    ALGORITHMS = [("RS384", "RS384 (RSA)"), ("ES384", "ES384 (EC P-384)")]
+
+    vendor = models.ForeignKey(EhrVendor, null=True, blank=True, on_delete=models.CASCADE, related_name="client_keys")
+    brand = models.ForeignKey(EhrBrand, null=True, blank=True, on_delete=models.CASCADE, related_name="client_keys")
+    kid = models.CharField(max_length=255)
+    alg = models.CharField(max_length=8, choices=ALGORITHMS)
+    public_jwk = models.JSONField()
+    private_key_encrypted = models.TextField(blank=True, default="")
+    created = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created", "id"]
+        constraints = [
+            models.CheckConstraint(
+                condition=(models.Q(vendor__isnull=False, brand__isnull=True))
+                | (models.Q(vendor__isnull=True, brand__isnull=False)),
+                name="ehrclientkey_one_owner",
+            ),
+            models.UniqueConstraint(fields=["vendor", "kid"], name="ehrclientkey_vendor_kid"),
+            models.UniqueConstraint(fields=["brand", "kid"], name="ehrclientkey_brand_kid"),
+        ]
+
+    def __str__(self):
+        return f"{self.kid} ({self.alg})"
+
+    @property
+    def has_private_key(self) -> bool:
+        return bool(self.private_key_encrypted)

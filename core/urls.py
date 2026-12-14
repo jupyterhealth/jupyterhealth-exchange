@@ -6,7 +6,7 @@ from rest_framework.routers import DefaultRouter
 from core.fhir.config import FHIR_VERSION
 
 from . import views
-from .views import common, ehr_patient_portal, ow, uscdi_patient_access
+from .views import common, ehr_client_keys, ehr_patient_portal, ow, uscdi_patient_access
 from .views.fhir import FHIRResourceView, capability_statement, smart_configuration
 from .views.fhir_import import FHIRImportView
 
@@ -47,6 +47,7 @@ api_router.register(r"studies", views.StudyViewSet, basename="Study")
 api_router.register(r"observations", views.ObservationViewSet, basename="Observation")
 api_router.register(r"data_sources", views.DataSourceViewSet, basename="DataSource")
 api_router.register(r"ehr_vendors", views.EhrVendorViewSet, basename="EhrVendor")
+api_router.register(r"ehr_brands", views.EhrBrandViewSet, basename="EhrBrand")
 api_router.register(r"clients", views.ClientViewSet, basename="Client")
 api_router.register(r"fhir_sources", views.FhirSourceViewSet, basename="FhirSource")
 api_router.register(r"invitation", views.PatientInvitationViewSet, basename="PatientInvitation")
@@ -62,6 +63,10 @@ urlpatterns = [
         name="apple-app-site-association",
     ),
     path(".well-known/assetlinks.json", common.assetlinks, name="assetlinks"),
+    # JWK Sets for confidential EHR clients (private_key_jwt): public, fixed URLs registered with
+    # the EHR vendor. See core/views/ehr_client_keys.py.
+    path(".well-known/jwks/ehr-vendor/<int:vendor_id>.json", ehr_client_keys.vendor_jwks, name="jwks-ehr-vendor"),
+    path(".well-known/jwks/ehr-brand/<int:brand_id>.json", ehr_client_keys.brand_jwks, name="jwks-ehr-brand"),
     # Home
     path("", common.home, name="home"),
     # Django auth and accounts

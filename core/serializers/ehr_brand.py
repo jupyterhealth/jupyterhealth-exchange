@@ -1,7 +1,30 @@
+from django.conf import settings
+from django.urls import reverse
 from rest_framework import serializers
 
-from core.models import EhrBrand, EhrBrandLocation, EhrVendor
+from core.models import EhrBrand, EhrBrandLocation, EhrClientKey, EhrVendor
 from core.models.ehr_brand import normalize_scopes
+
+
+def vendor_jwks_url(vendor_id: int) -> str:
+    """The fixed JWK Set URL for a vendor (see core.views.ehr_client_keys)."""
+    return settings.SITE_URL + reverse("jwks-ehr-vendor", args=[vendor_id])
+
+
+def brand_jwks_url(brand_id: int) -> str:
+    """The fixed JWK Set URL for a brand that overrides its vendor."""
+    return settings.SITE_URL + reverse("jwks-ehr-brand", args=[brand_id])
+
+
+class EhrClientKeySerializer(serializers.ModelSerializer):
+    """A key in a JWK Set, without its private key: that is returned once, by the generate action."""
+
+    has_private_key = serializers.BooleanField(read_only=True)
+
+    class Meta:
+        model = EhrClientKey
+        fields = ["id", "kid", "alg", "has_private_key", "public_jwk", "created"]
+        read_only_fields = fields
 
 
 class ExtraScopesField(serializers.CharField):
@@ -28,8 +51,49 @@ class EhrBrandSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = EhrBrand
-        fields = ["id", "name", "fhir_base_url", "fhir_version", "npi_type_2", "logo_url", "locations", "last_updated"]
+        fields = [
+            "id",
+            "name",
+            "fhir_base_url",
+            "fhir_version",
+            "npi_type_2",
+            "logo_url",
+            "client_type_override",
+            "locations",
+            "last_updated",
+        ]
         read_only_fields = fields
+
+
+class EhrBrandDetailSerializer(serializers.ModelSerializer):
+    """One brand's confidential client settings, for /api/v1/ehr_brands/<id>. Only
+    `client_type_override` is writable: null follows the vendor, a value overrides it."""
+
+    vendor_name = serializers.CharField(source="vendor.name", read_only=True)
+    vendor_client_type = serializers.CharField(source="vendor.client_type", read_only=True)
+    effective_client_type = serializers.CharField(read_only=True)
+    jwks_url = serializers.SerializerMethodField()
+    client_keys = EhrClientKeySerializer(many=True, read_only=True)
+
+    class Meta:
+        model = EhrBrand
+        fields = [
+            "id",
+            "name",
+            "vendor",
+            "vendor_name",
+            "vendor_client_type",
+            "fhir_base_url",
+            "client_type_override",
+            "effective_client_type",
+            "jwks_url",
+            "client_keys",
+            "last_updated",
+        ]
+        read_only_fields = [f for f in fields if f != "client_type_override"]
+
+    def get_jwks_url(self, brand) -> str:
+        return brand_jwks_url(brand.id)
 
 
 class EhrVendorListSerializer(serializers.ModelSerializer):
@@ -38,6 +102,7 @@ class EhrVendorListSerializer(serializers.ModelSerializer):
     # settings -- brands are fetched separately, per vendor, by EhrVendorSerializer on the detail view.
     name = serializers.CharField()
     extra_scopes = ExtraScopesField()
+    jwks_url = serializers.SerializerMethodField()
 
     class Meta:
         model = EhrVendor
@@ -48,9 +113,14 @@ class EhrVendorListSerializer(serializers.ModelSerializer):
             "supported_scopes",
             "skip_type_checklist",
             "extra_scopes",
+            "client_type",
+            "jwks_url",
             "last_updated",
         ]
-        read_only_fields = ["id", "last_updated"]
+        read_only_fields = ["id", "jwks_url", "last_updated"]
+
+    def get_jwks_url(self, vendor) -> str | None:
+        return vendor_jwks_url(vendor.id) if vendor.id else None
 
 
 class EhrVendorSerializer(serializers.ModelSerializer):
@@ -58,6 +128,8 @@ class EhrVendorSerializer(serializers.ModelSerializer):
     name = serializers.CharField()
     extra_scopes = ExtraScopesField()
     brands = EhrBrandSerializer(many=True, read_only=True)
+    jwks_url = serializers.SerializerMethodField()
+    client_keys = EhrClientKeySerializer(many=True, read_only=True)
 
     class Meta:
         model = EhrVendor
@@ -68,7 +140,13 @@ class EhrVendorSerializer(serializers.ModelSerializer):
             "supported_scopes",
             "skip_type_checklist",
             "extra_scopes",
+            "client_type",
+            "jwks_url",
+            "client_keys",
             "brands",
             "last_updated",
         ]
-        read_only_fields = ["id", "brands", "last_updated"]
+        read_only_fields = ["id", "jwks_url", "client_keys", "brands", "last_updated"]
+
+    def get_jwks_url(self, vendor) -> str | None:
+        return vendor_jwks_url(vendor.id) if vendor.id else None

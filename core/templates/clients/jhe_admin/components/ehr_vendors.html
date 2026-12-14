@@ -11,6 +11,7 @@
         <th scope="col">Supported Scopes</th>
         <th scope="col">Skip JHE Checklist</th>
         <th scope="col">Extra Scopes</th>
+        <th scope="col">Client Type</th>
       </tr>
     </thead>
     <tbody>
@@ -51,6 +52,7 @@
           </td>
           <td>{{#if skipTypeChecklist}}Yes{{else}}No{{/if}}</td>
           <td>{{extraScopes}}</td>
+          <td>{{clientTypeLabel}}</td>
         </tr>
       {{/ehrVendors}}
     </tbody>
@@ -75,6 +77,9 @@
   >
     <div class="modal-dialog">
       <div class="modal-content">
+        {{#if ehrBrandRecord}}
+          {{> ehrBrandModal}}
+        {{else}}
         <div class="modal-header">
           <h1 class="modal-title fs-5" id="staticBackdropLabel">
             {{#if create}} Create EHR Vendor {{/if}}
@@ -182,8 +187,24 @@
                     <code>patient/Binary.read</code>). Separate them with spaces or commas.
                   </div>
                 </div>
+                <div class="mb-3">
+                  <label for="ehrClientType" class="form-label">Client Type</label>
+                  <select class="form-select" id="ehrClientType" onchange="toggleEhrClientKeys(this)">
+                    {{#each ehrVendorRecord.clientTypeOptions}}
+                      <option value="{{value}}" {{#if selected}}selected{{/if}}>{{label}}</option>
+                    {{/each}}
+                  </select>
+                  <div class="form-text">
+                    How JHE signs in at the EHR's token endpoint. A confidential client signs with a key from the
+                    JWK Set below (<code>private_key_jwt</code>). A brand can override this. Configuration only
+                    for now: USCDI Patient Access still connects as a public client.
+                  </div>
+                </div>
               </fieldset>
             </form>
+            {{#unless delete}}
+              {{> ehrClientKeys ehrVendorRecord.clientKeysPanel}}
+            {{/unless}}
             {{#if read}}
               <hr />
               <p class="mb-0">Brands and Locations</p>
@@ -192,7 +213,13 @@
                 {{#each ehrVendorRecord.brands}}
                   <li>
                     <details>
-                      <summary title="{{fhirBaseUrl}}">{{name}} <span class="text-muted">({{locations.length}})</span></summary>
+                      <summary title="{{fhirBaseUrl}}">
+                        {{name}} <span class="text-muted">({{locations.length}})</span>
+                        {{#if overrideLabel}}<span class="badge text-bg-info">{{overrideLabel}}</span>{{/if}}
+                        <button type="button" class="btn btn-link btn-sm p-0 ms-1" data-brandid="{{id}}"
+                          onclick="event.preventDefault(); nav('ehrs', {brandId: this.dataset.brandid, update: true})"
+                        >Client settings</button>
+                      </summary>
                       <ul class="icon-bullet-list">
                         {{#each locations}}
                           <li title="{{addressText}}">{{name}}{{#if city}}, {{city}}{{/if}}</li>
@@ -223,8 +250,155 @@
             <button type="button" class="btn btn-danger" onclick="deleteEhrVendor({{ehrVendorRecord.id}})">Delete</button>
           {{/if}}
         </div>
+        {{/if}}
       </div>
     </div>
+  </div>
+</script>
+
+<!-- One brand's confidential client override, shown in the EHRs crud modal in place of the vendor form. -->
+<script id="t-ehr-brand-modal" type="text/template">
+  <div class="modal-header">
+    <h1 class="modal-title fs-5">Brand Client Settings</h1>
+    <button type="button" class="btn-close" aria-label="Close"
+      onclick="closeEhrBrand({{ehrBrandRecord.vendor}})"></button>
+  </div>
+  <div class="modal-body">
+    <div class="alert alert-warning validationError" style="display: none" role="alert"></div>
+    <div class="container-fluid">
+      <p class="mb-1"><strong>{{ehrBrandRecord.name}}</strong></p>
+      <p class="text-muted small mb-3">
+        {{ehrBrandRecord.vendorName}} &middot; <code>{{ehrBrandRecord.fhirBaseUrl}}</code>
+      </p>
+      <form>
+        <fieldset {{#unless update}}disabled{{/unless}}>
+          <div class="mb-3">
+            <label for="ehrClientType" class="form-label">Client Type</label>
+            <select class="form-select" id="ehrClientType" onchange="toggleEhrClientKeys(this)">
+              {{#each ehrBrandRecord.clientTypeOptions}}
+                <option value="{{value}}" {{#if selected}}selected{{/if}}>{{label}}</option>
+              {{/each}}
+            </select>
+            <div class="form-text">
+              Leave on the vendor setting unless this organization's registration differs from the vendor's,
+              eg an Epic customer that does not use the app-level JWK Set URL. A confidential override signs
+              with this brand's own JWK Set below, never the vendor's.
+            </div>
+          </div>
+        </fieldset>
+      </form>
+      {{> ehrClientKeys ehrBrandRecord.clientKeysPanel}}
+    </div>
+  </div>
+  <div class="modal-footer">
+    <button type="button" class="btn btn-secondary" onclick="closeEhrBrand({{ehrBrandRecord.vendor}})">Close</button>
+    {{#if update}}
+      <button type="button" class="btn btn-primary"
+        onclick="updateEhrBrand({{ehrBrandRecord.id}}, {{ehrBrandRecord.vendor}})">Update</button>
+    {{/if}}
+  </div>
+</script>
+
+<!-- The JWK Set of a vendor or a brand: its fixed URL, its keys, and (when editing) generate and import.
+     Shown while the Client Type select says confidential. -->
+<script id="t-ehr-client-keys" type="text/template">
+  <div id="ehrClientKeysSection" class="mb-3" {{#unless visible}}style="display: none"{{/unless}}>
+    <hr />
+    <p class="mb-2">JWK Set</p>
+    {{#if saveFirst}}
+      <div class="form-text">Create the vendor first, then edit it to add keys.</div>
+    {{else}}
+      <label for="ehrClientJwksUrl" class="form-label small mb-1">JWK Set URL (register this with the EHR vendor)</label>
+      <div class="input-group input-group-sm mb-3">
+        <input type="text" class="form-control" id="ehrClientJwksUrl" readonly value="{{jwksUrl}}" />
+        <button type="button" class="btn btn-outline-secondary"
+          onclick="copyEhrClientText(document.getElementById('ehrClientJwksUrl').value, this)">Copy</button>
+      </div>
+      <div id="ehrClientKeyList">{{> ehrClientKeyList}}</div>
+      {{#if canEdit}}
+        <div id="ehrClientKeyGenerated"></div>
+        <div class="d-flex gap-2 align-items-center mb-1">
+          <select class="form-select form-select-sm w-auto" id="ehrClientKeyAlg" aria-label="Key algorithm">
+            {{#each algOptions}}
+              <option value="{{value}}">{{label}}</option>
+            {{/each}}
+          </select>
+          <button type="button" class="btn btn-sm btn-outline-primary"
+            data-ownerpath="{{ownerPath}}" onclick="generateEhrClientKey(this.dataset.ownerpath)">Generate Key Pair</button>
+        </div>
+        <div class="form-text mb-3">
+          Adds a new key to the set; existing keys stay until you remove them, so you can rotate.
+          The private key is shown once. JHE keeps an encrypted copy.
+        </div>
+        <label for="ehrClientKeyPrivateImport" class="form-label small mb-1">Or import an existing private key (PEM or JWK)</label>
+        <textarea class="form-control form-control-sm font-monospace mb-2" id="ehrClientKeyPrivateImport" rows="4"
+          autocomplete="off" spellcheck="false"
+          placeholder='-----BEGIN PRIVATE KEY----- ... or {"keys": [{"kty": "RSA", "kid": "...", "d": "...", ...}]}'></textarea>
+        <div class="d-flex gap-2 align-items-center mb-1">
+          <input type="text" class="form-control form-control-sm w-50" id="ehrClientKeyPrivateKid"
+            placeholder="Key ID (optional)" aria-label="Key ID" />
+          <button type="button" class="btn btn-sm btn-outline-primary"
+            data-ownerpath="{{ownerPath}}" onclick="importEhrClientPrivateKey(this.dataset.ownerpath)">Import Private Key</button>
+        </div>
+        <div class="form-text mb-3">
+          RSA of at least 2048 bits (RS384) or EC P-384 (ES384): a PEM key without a password, or a private
+          JWK (alone, or the one key of a JWK Set). A JWK keeps its own kid. For a PEM key, give the key ID it
+          is registered under at the EHR, if it already is; otherwise JHE uses its thumbprint. If its public key
+          is already in the set, JHE attaches the private key to that entry. JHE stores it encrypted and never
+          shows it again.
+        </div>
+        <label for="ehrClientKeyImport" class="form-label small mb-1">Or paste a public JWK Set</label>
+        <textarea class="form-control form-control-sm font-monospace mb-2" id="ehrClientKeyImport" rows="4"
+          placeholder='{"keys": [{"kty": "RSA", "kid": "...", "n": "...", "e": "AQAB"}]}'></textarea>
+        <button type="button" class="btn btn-sm btn-outline-primary"
+          data-ownerpath="{{ownerPath}}" onclick="importEhrClientKeys(this.dataset.ownerpath)">Add Keys</button>
+        <div class="form-text">
+          Public keys only (RS384 RSA of at least 2048 bits, or ES384 EC P-384), for a key whose private key
+          stays outside JHE. JHE cannot sign with it until you import its private key above.
+        </div>
+      {{/if}}
+    {{/if}}
+  </div>
+</script>
+
+<script id="t-ehr-client-key-list" type="text/template">
+  {{#if keys.length}}
+    <table class="table table-sm small mb-3">
+      <thead>
+        <tr><th scope="col">Key ID</th><th scope="col">Alg</th><th scope="col">Private Key</th><th scope="col">Added</th>{{#if canEdit}}<th scope="col"></th>{{/if}}</tr>
+      </thead>
+      <tbody>
+        {{#each keys}}
+          <tr>
+            <td><code class="text-break">{{kid}}</code></td>
+            <td>{{alg}}</td>
+            <td>{{#if hasPrivateKey}}Held by JHE{{else}}Not held{{/if}}</td>
+            <td>{{createdLabel}}</td>
+            {{#if ../canEdit}}
+              <td>
+                <button type="button" class="btn btn-sm btn-outline-danger"
+                  data-ownerpath="{{../ownerPath}}" data-keyid="{{id}}" data-kid="{{kid}}"
+                  onclick="removeEhrClientKey(this.dataset.ownerpath, this.dataset.keyid, this.dataset.kid)">Remove</button>
+              </td>
+            {{/if}}
+          </tr>
+        {{/each}}
+      </tbody>
+    </table>
+  {{else}}
+    <div class="alert alert-light small mb-3" role="alert">No keys yet. A confidential client needs at least one.</div>
+  {{/if}}
+</script>
+
+<script id="t-ehr-client-key-generated" type="text/template">
+  <div class="alert alert-warning small" role="alert">
+    <p class="mb-2">
+      New key <code>{{kid}}</code> ({{alg}}) added. Copy the private key now if you need it outside JHE:
+      it will not be shown again. JHE keeps an encrypted copy for signing.
+    </p>
+    <textarea class="form-control form-control-sm font-monospace mb-2" id="ehrClientKeyPrivatePem" rows="6" readonly>{{privateKeyPem}}</textarea>
+    <button type="button" class="btn btn-sm btn-outline-secondary"
+      onclick="copyEhrClientText(document.getElementById('ehrClientKeyPrivatePem').value, this)">Copy Private Key</button>
   </div>
 </script>
 {% endverbatim %}

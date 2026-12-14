@@ -359,9 +359,10 @@ function getCurrentRouteAndParams() {
 // response is returned untouched instead of being turned into a page-level error alert. Use it
 // only for a status that is an expected outcome of the request rather than a fault (e.g. the 403
 // a FHIR search returns for a Patient ID the practitioner may not see).
+// `options.sensitive` keeps the request body out of the console log (eg a private key).
 async function apiRequest(method, resourcePath, query, extraHeaders, options) {
   console.log(
-    `apiRequest: ${method} ${resourcePath} ${JSON.stringify(query)}`
+    `apiRequest: ${method} ${resourcePath} ${options && options.sensitive ? "[body not logged]" : JSON.stringify(query)}`
   );
   const handledStatuses = (options && options.handledStatuses) || [];
   const headers = {
@@ -2442,6 +2443,157 @@ function readEhrVendorScopeCheckboxes() {
     .join(" ");
 }
 
+// ── Confidential client (JWK Set) settings, shared by the vendor form and the brand override ──
+
+const EHR_CLIENT_TYPE_CONFIDENTIAL = "confidential";
+
+// Options for the Client Type select. `inheritLabel` adds a first, empty option (the brand form's
+// "use the vendor's setting"); without it the select starts on `current`, public when unset.
+function ehrClientTypeOptions(current, inheritLabel) {
+  const options = Object.entries(CONSTANTS.EHR_CLIENT_TYPES).map(([value, label]) => ({
+    value: value,
+    label: label,
+    selected: value === (current || (inheritLabel === undefined ? "public" : "")),
+  }));
+  if (inheritLabel !== undefined) options.unshift({ value: "", label: inheritLabel, selected: !current });
+  return options;
+}
+
+function ehrClientKeyRow(key) {
+  return { ...key, createdLabel: new Date(key.created).toLocaleString() };
+}
+
+// Context for t-ehr-client-keys. `ownerPath` is the API path of the vendor or brand that owns the
+// keys (ehr_vendors/<id> or ehr_brands/<id>).
+function ehrClientKeysPanel({ ownerPath, jwksUrl, keys, canEdit, visible, saveFirst }) {
+  return {
+    ownerPath: ownerPath,
+    jwksUrl: jwksUrl,
+    canEdit: !!canEdit,
+    visible: !!visible,
+    saveFirst: !!saveFirst,
+    keys: (keys || []).map(ehrClientKeyRow),
+    algOptions: Object.entries(CONSTANTS.EHR_CLIENT_KEY_ALGORITHMS).map(([value, label]) => ({ value, label })),
+  };
+}
+
+function registerEhrClientKeyPartials() {
+  Handlebars.registerPartial("ehrClientKeys", document.getElementById("t-ehr-client-keys").innerHTML);
+  Handlebars.registerPartial("ehrClientKeyList", document.getElementById("t-ehr-client-key-list").innerHTML);
+  Handlebars.registerPartial("ehrBrandModal", document.getElementById("t-ehr-brand-modal").innerHTML);
+}
+
+function toggleEhrClientKeys(select) {
+  const section = document.getElementById("ehrClientKeysSection");
+  if (section) section.style.display = select.value === EHR_CLIENT_TYPE_CONFIDENTIAL ? "" : "none";
+}
+
+async function refreshEhrClientKeys(ownerPath) {
+  const response = await apiRequest("GET", `${ownerPath}/client_keys`);
+  if (!response || !response.ok) return;
+  const keys = await response.json();
+  const list = Handlebars.compile(document.getElementById("t-ehr-client-key-list").innerHTML);
+  document.getElementById("ehrClientKeyList").innerHTML = list({
+    ownerPath: ownerPath,
+    canEdit: true,
+    keys: keys.map(ehrClientKeyRow),
+  });
+}
+
+async function generateEhrClientKey(ownerPath) {
+  clearModalValidationErrors();
+  const alg = document.getElementById("ehrClientKeyAlg").value;
+  const response = await apiRequest("POST", `${ownerPath}/client_keys/generate`, { alg: alg });
+  if (!response || !response.ok) return;
+  const key = await response.json();
+  // The only time the private key is ever sent: show it once, then forget it.
+  const generated = Handlebars.compile(document.getElementById("t-ehr-client-key-generated").innerHTML);
+  document.getElementById("ehrClientKeyGenerated").innerHTML = generated(key);
+  await refreshEhrClientKeys(ownerPath);
+}
+
+async function importEhrClientKeys(ownerPath) {
+  clearModalValidationErrors();
+  const textarea = document.getElementById("ehrClientKeyImport");
+  const jwks = textarea.value.trim();
+  if (!jwks) return displayModalValidationError(["Paste a JWK Set first."]);
+  const response = await apiRequest("POST", `${ownerPath}/client_keys/import`, { jwks: jwks });
+  if (!response || !response.ok) return;
+  textarea.value = "";
+  await refreshEhrClientKeys(ownerPath);
+}
+
+async function importEhrClientPrivateKey(ownerPath) {
+  clearModalValidationErrors();
+  const textarea = document.getElementById("ehrClientKeyPrivateImport");
+  const kidInput = document.getElementById("ehrClientKeyPrivateKid");
+  const pem = textarea.value.trim();
+  if (!pem) return displayModalValidationError(["Paste a private key (PEM or JWK) first."]);
+  const response = await apiRequest(
+    "POST",
+    `${ownerPath}/client_keys/import_private`,
+    { privateKey: pem, kid: kidInput.value.trim() || null },
+    undefined,
+    { sensitive: true }
+  );
+  if (!response || !response.ok) return;
+  // Clear the key out of the page as soon as JHE has it.
+  textarea.value = "";
+  kidInput.value = "";
+  await refreshEhrClientKeys(ownerPath);
+}
+
+async function removeEhrClientKey(ownerPath, keyId, kid) {
+  if (
+    !confirm(
+      `Remove key ${kid}? Anything signing with it stops working once the EHR refreshes its copy ` +
+        "of the JWK Set (up to 5 minutes). A private key JHE holds for it is deleted."
+    )
+  )
+    return;
+  clearModalValidationErrors();
+  const response = await apiRequest("DELETE", `${ownerPath}/client_keys/${keyId}`);
+  if (!response || !response.ok) return;
+  await refreshEhrClientKeys(ownerPath);
+}
+
+function copyEhrClientText(text, button) {
+  navigator.clipboard.writeText(text).then(() => {
+    const label = button.textContent;
+    button.textContent = "Copied";
+    setTimeout(() => (button.textContent = label), 1500);
+  });
+}
+
+// The brand override modal returns to its vendor's detail view, where the brand was picked.
+async function closeEhrBrand(vendorId) {
+  crudModal.hide();
+  await new Promise((resolve) => setTimeout(resolve, 600)); // wait for the modal to hide
+  await nav("ehrs", { id: vendorId, read: true });
+}
+
+async function updateEhrBrand(id, vendorId) {
+  clearModalValidationErrors();
+  const override = document.getElementById("ehrClientType").value || null;
+  const response = await apiRequest("PATCH", `ehr_brands/${id}`, { clientTypeOverride: override });
+  if (response && response.ok) await closeEhrBrand(vendorId);
+}
+
+async function loadEhrBrandRecord(queryParams) {
+  const response = await apiRequest("GET", `ehr_brands/${queryParams.brandId}`);
+  const brand = await response.json();
+  const vendorLabel = CONSTANTS.EHR_CLIENT_TYPES[brand.vendorClientType] || brand.vendorClientType;
+  brand.clientTypeOptions = ehrClientTypeOptions(brand.clientTypeOverride, `Use vendor setting (${vendorLabel})`);
+  brand.clientKeysPanel = ehrClientKeysPanel({
+    ownerPath: `ehr_brands/${brand.id}`,
+    jwksUrl: brand.jwksUrl,
+    keys: brand.clientKeys,
+    canEdit: !!queryParams.update,
+    visible: brand.clientTypeOverride === EHR_CLIENT_TYPE_CONFIDENTIAL,
+  });
+  return brand;
+}
+
 async function renderEhrVendors(queryParams) {
   const content = Handlebars.compile(
     document.getElementById("t-ehr-vendors").innerHTML
@@ -2452,10 +2604,13 @@ async function renderEhrVendors(queryParams) {
   const ehrVendors = ehrVendorsPaginated.results.map((vendor) => ({
     ...vendor,
     scopeLabels: ehrVendorScopeLabels(vendor.supportedScopes),
+    clientTypeLabel: CONSTANTS.EHR_CLIENT_TYPES[vendor.clientType] || vendor.clientType,
   }));
   let ehrVendorRecord = {};
+  // A brandId opens one brand's client settings in the crud modal instead of a vendor form.
+  const ehrBrandRecord = queryParams.brandId ? await loadEhrBrandRecord(queryParams) : null;
 
-  if (queryParams.read || queryParams.update || queryParams.delete) {
+  if (!ehrBrandRecord && (queryParams.read || queryParams.update || queryParams.delete)) {
     const ehrVendorRecordResponse = await apiRequest(
       "GET",
       `ehr_vendors/${queryParams.id}`
@@ -2464,6 +2619,20 @@ async function renderEhrVendors(queryParams) {
   }
 
   ehrVendorRecord.scopeOptions = buildEhrVendorScopeOptions(ehrVendorRecord.supportedScopes);
+  ehrVendorRecord.clientTypeOptions = ehrClientTypeOptions(ehrVendorRecord.clientType);
+  ehrVendorRecord.clientKeysPanel = ehrClientKeysPanel({
+    ownerPath: `ehr_vendors/${ehrVendorRecord.id}`,
+    jwksUrl: ehrVendorRecord.jwksUrl,
+    keys: ehrVendorRecord.clientKeys,
+    canEdit: !!queryParams.update,
+    visible: ehrVendorRecord.clientType === EHR_CLIENT_TYPE_CONFIDENTIAL,
+    saveFirst: !!queryParams.create,
+  });
+  ehrVendorRecord.brands = (ehrVendorRecord.brands || []).map((brand) => ({
+    ...brand,
+    overrideLabel: brand.clientTypeOverride ? CONSTANTS.EHR_CLIENT_TYPES[brand.clientTypeOverride] : null,
+  }));
+  registerEhrClientKeyPartials();
 
   Handlebars.registerPartial(
     "crudButton",
@@ -2474,6 +2643,7 @@ async function renderEhrVendors(queryParams) {
     ...queryParams,
     ehrVendors: ehrVendors,
     ehrVendorRecord: ehrVendorRecord,
+    ehrBrandRecord: ehrBrandRecord,
     // The EHRs route is superuserOnly, so anyone who can reach this page can manage it.
     canManageEhrVendors: true,
   };
@@ -2495,6 +2665,7 @@ function readEhrVendorForm() {
     supportedScopes: readEhrVendorScopeCheckboxes() || null,
     skipTypeChecklist: document.getElementById("ehrVendorSkipTypeChecklist").checked,
     extraScopes: document.getElementById("ehrVendorExtraScopes").value.trim().split(/\s+/).filter(Boolean).join(" "),
+    clientType: document.getElementById("ehrClientType").value,
   };
 }
 
