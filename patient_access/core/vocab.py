@@ -31,6 +31,26 @@ class FailureKind(StrEnum):
     CONSENT_WITHDRAWN = "consent_withdrawn"  # the patient withdrew consent; nothing to do
 
 
+class FailureCause(StrEnum):
+    """Why a pull, or one delivery of it, failed: for the operator. Separate from `FailureKind`,
+    which picks the patient's wording. A fixed list, so an operator can filter on it."""
+
+    HOSPITAL = "hospital"  # discovery or the fetch failed; the hospital stopped answering
+    AUTHORIZATION = "authorization"  # the token expired or was refused before the fetch finished
+    STORAGE_BACKEND = "storage_backend"  # S3 or JHE's store could not be written after its retries
+    CONFIGURATION = "configuration"  # no backend enabled, no bucket, a vendor row changed mid-pull, a bad layout
+    JHE = "jhe"  # a bug or a crash in JHE itself; the crash cap ended the job
+    CONSENT_WITHDRAWN = "consent_withdrawn"  # the patient stopped sharing before delivery
+
+
+class BackendName(StrEnum):
+    """The storage backends a pull can be delivered to. A job records the ones enabled when it
+    was created, in delivery order."""
+
+    JHE = "jhe"
+    S3 = "s3"
+
+
 class Keep(StrEnum):
     """Which resources of an answer a query row keeps, when not all of them."""
 

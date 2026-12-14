@@ -20,11 +20,11 @@ from collections import Counter
 from collections.abc import Mapping
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SecretStr
 
-from .vocab import AuthMethodName, FailureKind, ScopeVersion, TypeChoice
+from .vocab import AuthMethodName, BackendName, FailureCause, FailureKind, ScopeVersion, TypeChoice
 
 JobId = str
 JsonObject = dict[str, Any]
@@ -47,17 +47,37 @@ class Record(BaseModel):
 # --- who and where ---------------------------------------------------------------------------
 
 
+PARTICIPANT_PROVIDER = "jhe_patient_token"
+"""How JHE established who the participant is, recorded in the bundle's provenance: the patient's
+own bearer token. One value, since JHE has one way of knowing."""
+
+
 class Participant(Value):
     """Who a pull is for, in JHE's terms: the patient, the data source the pull is for, and the
     FhirSource the records are recorded under. `study_ids` are the studies the patient consented
     this data source to when the pull was created. The bundle's provenance and a storage
-    backend's key layout read these by name."""
+    backend's key layout read these by name (`fields`)."""
 
     patient_id: int
     data_source_id: int
     fhir_source_id: int
     fhir_source_uri: str
     study_ids: tuple[int, ...] = ()
+
+    @property
+    def ref(self) -> str:
+        """JHE's stable identifier for the person: the Patient pk, as the bundle records it."""
+        return str(self.patient_id)
+
+    def fields(self) -> dict[str, int | str | tuple[int, ...]]:
+        """The fields by name, in declaration order: what the bundle and a key layout read."""
+        return {
+            "patient_id": self.patient_id,
+            "data_source_id": self.data_source_id,
+            "fhir_source_id": self.fhir_source_id,
+            "fhir_source_uri": self.fhir_source_uri,
+            "study_ids": self.study_ids,
+        }
 
 
 class Endpoint(Value):
@@ -192,7 +212,8 @@ class Source(Value):
     brand_npi: str | None = None
     facility_id: str | None = None
     facility_name: str | None = None
-    ehr_patient_id: str
+    # The hospital's own id for the patient. Held while the pull runs; erased when it ends.
+    ehr_patient_id: str | None
     scopes_requested: tuple[str, ...]
     scopes_granted: tuple[str, ...]
     scopes_declined: tuple[str, ...] = ()
@@ -311,11 +332,22 @@ class DocumentRecord(Value):
     sha256: str | None = None
 
 
+class DocumentSummary(Value):
+    """What is left of the document records once the pull has ended: the counts."""
+
+    stored: int
+    skipped: dict[SkipReason, int]
+    bytes: int
+
+
 class DocumentOutcome(Record):
-    """The documents pass: one record per candidate. Counts are derived, never stored."""
+    """The documents pass: one record per candidate while the pull runs. Each record names a
+    hospital resource id, so when the pull ends the records are replaced by their counts
+    (`erase`); the bundle, which lists them, has been written by then."""
 
     status: OutcomeStatus = OutcomeStatus.PENDING
     records: list[DocumentRecord] = Field(default_factory=list)
+    summary: DocumentSummary | None = None  # set by `erase`, in place of the records
     error: str | None = None
     seconds: float = 0.0
     capped: bool = False  # a count or size cap refused at least one document
@@ -333,6 +365,12 @@ class DocumentOutcome(Record):
     def bytes(self) -> int:
         return sum(r.size or 0 for r in self.stored)
 
+    def erase(self) -> None:
+        """Replace the records by their counts. For the end of a pull."""
+        self.summary = DocumentSummary(stored=len(self.stored), skipped=dict(self.skipped), bytes=self.bytes)
+        self.records = []
+        self._positions = None
+
     def record(self, rec: DocumentRecord) -> None:
         """Add or replace the record for a blob id (a resumed pass replaces its earlier record).
         Constant time: the pass records up to the count cap (10,000) one by one."""
@@ -349,6 +387,88 @@ class DocumentOutcome(Record):
         """Drop the records for these blobs (their content was lost and will be fetched again)."""
         self.records = [r for r in self.records if r.blob_id not in blob_ids]
         self._positions = None
+
+
+# --- delivery --------------------------------------------------------------------------------
+
+
+class PendingUpload(Value):
+    """A multipart upload that was started and not yet completed or aborted. Recorded on the
+    job so a resumed or failed job aborts it: orphan parts are billed until aborted."""
+
+    bucket: str
+    key: str
+    upload_id: str
+
+
+class S3Receipt(Value):
+    """One object in the deployment's bucket: the whole pull as a document Bundle."""
+
+    backend: Literal[BackendName.S3] = BackendName.S3
+    bucket: str
+    key: str
+    etag: str
+    version_id: str | None = None
+    bytes: int
+    sha256: str
+    parts: int
+
+    @property
+    def location(self) -> str:
+        return f"s3://{self.bucket}/{self.key}"
+
+
+class ReferenceCounts(Value):
+    """What JHE's reference pass did after the import (`index_fhir_source_refs`)."""
+
+    rows_indexed: int
+    refs_rewritten: int
+    refs_not_found: int
+
+
+class JheReceipt(Value):
+    """The pull's resources written to JHE's own store under one FhirSource, by count."""
+
+    backend: Literal[BackendName.JHE] = BackendName.JHE
+    fhir_source_id: int
+    created: int
+    updated: int
+    unchanged: int
+    rejected: int
+    rejected_by_type: dict[str, int] = Field(default_factory=dict)
+    references: ReferenceCounts | None = None
+
+
+Receipt = Annotated[S3Receipt | JheReceipt, Field(discriminator="backend")]
+
+
+class DeliveryStatus(StrEnum):
+    PENDING = "pending"
+    DELIVERING = "delivering"
+    RETRYING = "retrying"  # failed; another attempt follows
+    DONE = "done"
+    FAILED = "failed"  # nothing more will be tried
+
+    @property
+    def settled(self) -> bool:
+        return self in (DeliveryStatus.DONE, DeliveryStatus.FAILED)
+
+
+class Delivery(Record):
+    """One backend's share of a pull. Every backend on the job is required; each is retried on
+    its own, and one that is done is never run again (nothing is rolled back)."""
+
+    backend: BackendName
+    status: DeliveryStatus = DeliveryStatus.PENDING
+    attempts: int = 0
+    receipt: Receipt | None = None
+    failure: str | None = None  # fixed text for the operator: the exception's type, never its message
+    failure_cause: FailureCause | None = None
+    # Every upload started and not yet completed or aborted. A list, not one slot: when an abort
+    # fails, the next attempt's upload must not overwrite the record of the earlier one.
+    pending_uploads: list[PendingUpload] = Field(default_factory=list)
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
 
 
 # --- the job record --------------------------------------------------------------------------
@@ -382,9 +502,13 @@ class Job(Record):
     token_expires_at: datetime | None = None
     outcomes: list[TypeOutcome] = Field(default_factory=list)
     documents: DocumentOutcome = Field(default_factory=DocumentOutcome)
+    # The backends enabled when the job was created, in delivery order, each with its progress.
+    deliveries: list[Delivery] = Field(default_factory=list)
     spool_ref: str | None = None
     failure: str | None = None  # what went wrong, for the operator (JHE words it for patients)
     failure_kind: FailureKind | None = None
+    failure_cause: FailureCause | None = None
+    retry_at: datetime | None = None  # not before this does a worker pick the job up again
     runs: int = 0  # how many times a worker has picked the job up
     created_at: datetime
     updated_at: datetime | None = None
@@ -394,6 +518,20 @@ class Job(Record):
         return self.credentials.ehr_access_token is not None and (
             self.token_expires_at is None or self.token_expires_at > now
         )
+
+    @property
+    def backends(self) -> tuple[BackendName, ...]:
+        return tuple(d.backend for d in self.deliveries)
+
+    def delivery(self, backend: BackendName) -> Delivery:
+        """Raises KeyError when the backend is not on this job."""
+        for d in self.deliveries:
+            if d.backend is backend:
+                return d
+        raise KeyError(backend)
+
+    def runnable_at(self, now: datetime) -> bool:
+        return not self.status.terminal and (self.retry_at is None or self.retry_at <= now)
 
 
 # --- the working directory -------------------------------------------------------------------

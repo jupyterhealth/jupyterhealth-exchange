@@ -7,23 +7,36 @@ A pull runs in five phases:
     3. authorize SMART launch, callback, token exchange, job created           AuthAttemptStore, JobStore,
                                                                                JobDispatcher
     4. fetch     every granted type and its documents into the working directory  Spool, SpoolHandle, BlobWriter
-    5. deliver   the working directory handed to each storage backend          (the pipeline)
+    5. deliver   the working directory handed to each storage backend          StorageBackend, DeliveryProgress
 
-Phases 1-3 run in the web process (`flow.py`); 4-5 run in a worker. Two interfaces exist for a
-reason beyond testing: `JobStore` and `AuthAttemptStore` keep job state in the database, where a
-later task queue can find it, and `JobDispatcher` is the one seam a task queue replaces. The
-in-memory implementations in `patient_access.testing.memory` are the reference behaviour and
-what lets the engine's tests run without a database.
+Phases 1-3 run in the web process (`flow.py`); 4-5 run in a worker (`pipeline.run_job`). Two
+interfaces exist for a reason beyond testing: `JobStore` and `AuthAttemptStore` keep job state in
+the database, where a later task queue can find it, and `JobDispatcher` is the one seam a task
+queue replaces. `StorageBackend` is the list the RFC asks for: JHE's own store and S3, each on or
+off per deployment. The in-memory implementations in `patient_access.testing.memory` are the
+reference behaviour and what lets the engine's tests run without a database.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import timedelta
 from typing import Protocol
 
 from .lease import Lease
-from .models import AuthAttempt, BlobMeta, Job, JobId, JsonObject, SpoolIndex
+from .models import (
+    AuthAttempt,
+    BlobMeta,
+    Delivery,
+    Job,
+    JobId,
+    JsonObject,
+    Participant,
+    PendingUpload,
+    Receipt,
+    SpoolIndex,
+)
+from .vocab import BackendName, FailureCause
 
 
 class AuthAttemptStore(Protocol):
@@ -45,9 +58,8 @@ class AuthAttemptStore(Protocol):
 class JobStore(Protocol):
     """Where jobs live from the callback to the end of delivery. The pipeline saves after every
     step, so a worker that dies leaves an honest row to resume from. Claiming is here too: a
-    lease on the row is what stops two workers running the same job, and every write by a
-    worker is fenced by its lease (see `lease.py`). What a runner needs beyond that (the next
-    runnable job, renewing and releasing a lease, counting crashes) comes with the runner."""
+    lease on the row is what stops the thread and the cron sweep running the same job, and every
+    write by a worker is fenced by its lease (see `lease.py`)."""
 
     def create(self, job: Job) -> Job:
         """Persist a new job and return it with its id assigned."""
@@ -64,6 +76,27 @@ class JobStore(Protocol):
 
     def claim(self, job_id: JobId, worker: str, lease: timedelta) -> bool:
         """Lease one named job, only if it is not terminal and not leased by someone else."""
+        ...
+
+    def claim_next(self, worker: str, lease: timedelta, exclude: frozenset[JobId] = frozenset()) -> JobId | None:
+        """Lease the oldest runnable job not in `exclude`: not terminal, not leased by a live
+        worker, and not waiting for its `retry_at` (see `Job.runnable_at`)."""
+        ...
+
+    def renew(self, job_id: JobId, worker: str, lease: timedelta) -> bool:
+        """Extend a lease this worker holds. False when it no longer holds it."""
+        ...
+
+    def release(self, job_id: JobId, worker: str) -> None: ...
+
+    def record_crash(self, lease: Lease) -> int:
+        """Count a run that raised out of the pipeline; returns the count. Works on the row's own
+        columns, so it holds even when the job body cannot be loaded."""
+        ...
+
+    def fail_crashed(self, lease: Lease, failure: str) -> None:
+        """End a job that keeps crashing: terminal with cause `jhe`, credentials cleared, without
+        loading the body (which may be what is broken). The sweep deletes its working directory."""
         ...
 
     def live_spool_refs(self) -> frozenset[str]:
@@ -148,6 +181,63 @@ class Spool(Protocol):
     def sweep(self, keep: frozenset[str], older_than: timedelta) -> list[str]:
         """Delete working directories not in `keep` and older than `older_than`. Returns what was deleted."""
         ...
+
+
+class DeliveryProgress(Protocol):
+    """How a destination tells the pipeline about an upload in flight, so it is recorded on the
+    job and aborted if the process dies before completing it. The destination never touches the
+    job store."""
+
+    def started(self, upload: PendingUpload) -> None: ...
+
+    def ended(self, upload: PendingUpload) -> None:
+        """The upload completed or was aborted: nothing is left to clean up."""
+        ...
+
+
+class DeliveryFailed(Exception):
+    """A backend could not store the pull. `cause` says why, for the operator; the message is
+    the exception's type or a fixed phrase, never anything a server or a record said. The
+    pipeline retries the delivery, up to its cap."""
+
+    def __init__(self, cause: FailureCause, message: str) -> None:
+        super().__init__(message)
+        self.cause = cause
+
+
+class StorageBackend(Protocol):
+    """One place a pull is delivered to. Built for each attempt from the settings read at the
+    start of that attempt, so a changed bucket or a flipped switch takes effect on the next run."""
+
+    @property
+    def name(self) -> BackendName: ...
+
+    def deliver(self, job: Job, spool: SpoolHandle, progress: DeliveryProgress) -> Receipt:
+        """Deliver the whole pull. Safe to call again after a failure. Raises `DeliveryFailed`
+        for a store that cannot be written or settings that cannot be used; anything else that
+        escapes is a bug and is counted as JHE's."""
+        ...
+
+    def clean_up(self, delivery: Delivery) -> None:
+        """Remove what an earlier attempt of this delivery left open (S3: abort its multipart
+        uploads). Best effort: what cannot be removed now stays recorded for the next attempt."""
+        ...
+
+
+# S3 keeps the patient's documents (as Binary entries of the bundle); JHE's own store takes the
+# resources only. The fetch downloads documents only when a backend on the job keeps them.
+KEEPS_DOCUMENTS: frozenset[BackendName] = frozenset({BackendName.S3})
+
+
+class ConsentWithdrawn(Exception):
+    """The patient no longer shares with any study for this data source: nothing more is
+    delivered, and the pull ends. The message is safe to show the patient."""
+
+
+ConsentCheck = Callable[[Job], Participant]
+"""Called just before each backend's delivery. Returns the participant as it stands now (the
+studies the patient still consents to), which the bundle then records; raises
+`ConsentWithdrawn` to end the pull without delivering. JHE reads its consent tables here."""
 
 
 class JobDispatcher(Protocol):

@@ -43,6 +43,8 @@ dev = [
     "pyyaml",
     # The patient access engine's own tests and checks (patient_access/).
     "hypothesis",
+    "ijson",
+    "moto",
     "mypy",
     "import-linter",
     "types-requests",
@@ -89,9 +91,13 @@ exclude = [
 python_version = "3.11"
 plugins = ["pydantic.mypy"]
 files = ["patient_access"]
-exclude = ["patient_access/tests/"]
+exclude = ["patient_access/tests/", "patient_access/scripts/"]
 strict = true
 warn_unreachable = true
+
+[[tool.mypy.overrides]]
+module = ["boto3", "boto3.*", "botocore.*"]
+ignore_missing_imports = true
 
 [tool.pydantic-mypy]
 init_forbid_extra = true
@@ -106,7 +112,13 @@ include_external_packages = true
 name = "the engine's core depends on nothing else in the package"
 type = "forbidden"
 source_modules = ["patient_access.core"]
-forbidden_modules = ["patient_access.spool", "patient_access.dispatch", "patient_access.testing"]
+forbidden_modules = [
+    "patient_access.formatters",
+    "patient_access.destinations",
+    "patient_access.spool",
+    "patient_access.dispatch",
+    "patient_access.testing",
+]
 
 [[tool.importlinter.contracts]]
 name = "the engine does not use Django"
@@ -115,7 +127,7 @@ source_modules = ["patient_access"]
 forbidden_modules = ["django", "rest_framework", "core", "jhe"]
 
 [[tool.importlinter.contracts]]
-name = "the engine's core does not use boto3"
+name = "only the destinations use boto3"
 type = "forbidden"
-source_modules = ["patient_access.core", "patient_access.spool"]
+source_modules = ["patient_access.core", "patient_access.formatters", "patient_access.spool"]
 forbidden_modules = ["boto3", "botocore"]

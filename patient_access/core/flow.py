@@ -33,10 +33,11 @@ from pydantic import SecretStr
 
 from .interfaces import AuthAttemptStore, JobDispatcher, JobStore
 from .log import log
-from .models import AuthAttempt, Credentials, Job, Participant, Selection, Source, TokenResponse
+from .models import AuthAttempt, Credentials, Delivery, Job, Participant, Selection, Source, TokenResponse
 from .puller import plan_outcomes
 from .smart import ATTEMPT_TTL, SmartError, authorize_url, discover, exchange, pkce_pair
 from .source_settings import SourceSettings
+from .vocab import BackendName
 
 
 class FlowErrorKind(StrEnum):
@@ -155,11 +156,16 @@ def create_job(
     participant: Participant,
     *,
     settings: SourceSettings,
+    backends: tuple[BackendName, ...],
     jobs: JobStore,
     dispatcher: JobDispatcher,
     clock: Callable[[], datetime],
 ) -> Job:
-    """The job row, with the EHR token encrypted at rest by the store, and its dispatch."""
+    """The job row, with the EHR token encrypted at rest by the store, and its dispatch.
+    `backends`: the storage backends enabled now, in delivery order; the job records them, so a
+    switch flipped while it runs does not change what this pull delivers to."""
+    if not backends:
+        raise ValueError("a job needs at least one storage backend")
     job = jobs.create(
         Job(
             id="",
@@ -168,6 +174,7 @@ def create_job(
             credentials=Credentials(ehr_access_token=token.access_token),
             token_expires_at=token.expires_at,
             outcomes=plan_outcomes(settings, attempt.scopes, token.scopes_granted),
+            deliveries=[Delivery(backend=b) for b in backends],
             created_at=clock(),
         )
     )

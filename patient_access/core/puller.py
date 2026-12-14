@@ -349,6 +349,8 @@ def fetch_resources(
     the pipeline then fails the job rather than deliver part of the record. Raises FetchAborted
     on a 401."""
     patient = job.source.ehr_patient_id
+    if patient is None:
+        raise ValueError("the pull has no EHR patient id: it has already ended")
     specs = {q.label: q for q in settings.queries_for(job.source.scopes_granted)}
     by_type: dict[str, list[TypeOutcome]] = {}
     for o in job.outcomes:
