@@ -8,7 +8,7 @@ the plain Django admin instead).
 import pytest
 from rest_framework.test import APIClient
 
-from core.models import EhrBrand, EhrBrandLocation, EhrVendor
+from core.models import EhrBrand, EhrBrandLocation, EhrVendor, SignInSettings
 
 URL = "/api/v1/ehr_vendors"
 
@@ -127,3 +127,52 @@ def test_patient_is_denied(patient_client, vendor):
 
 def test_anonymous_is_401(db, vendor):
     assert APIClient().get(URL).status_code == 401
+
+
+def test_superuser_can_set_the_sign_in_settings(superuser_client, vendor):
+    r = superuser_client.patch(f"{URL}/{vendor.id}", {"skipTypeChecklist": True, "extraScopes": "profile"})
+    assert r.status_code == 200, r.text
+    vendor.refresh_from_db()
+    assert vendor.skip_type_checklist is True and vendor.extra_scopes == "profile"
+    row = next(row for row in superuser_client.get(URL).json()["results"] if row["id"] == vendor.id)
+    assert row["skipTypeChecklist"] is True and row["extraScopes"] == "profile"
+
+
+@pytest.mark.parametrize(
+    "given", ["profile,patient/Binary.read", "profile, patient/Binary.read", " profile\n patient/Binary.read profile "]
+)
+def test_extra_scopes_are_stored_one_space_apart_whatever_separated_them(superuser_client, vendor, given):
+    # The admin page's text box and an API client may send commas or stray whitespace; the row
+    # holds the one spelling every reader splits on, so no sign-in ever asks for "profile,patient/Binary.read".
+    r = superuser_client.patch(f"{URL}/{vendor.id}", {"extraScopes": given})
+    assert r.status_code == 200, r.text
+    vendor.refresh_from_db()
+    assert vendor.extra_scopes == "profile patient/Binary.read"
+    created = superuser_client.post(URL, {"name": "Acme EHR", "extraScopes": given})
+    assert created.status_code == 201, created.text
+    assert EhrVendor.objects.get(name="Acme EHR").extra_scopes == "profile patient/Binary.read"
+
+
+def test_sign_in_settings_normalize_their_scopes():
+    assert SignInSettings(extra_scopes="a,b, c  a").extra_scopes == "a b c"
+    assert SignInSettings().extra_scopes == ""
+
+
+def test_migration_0053_sets_the_known_vendors_sign_in_settings_and_keeps_an_operators_scopes(db):
+    # The data step of 0053 moves what the code knew about Epic and Oracle Health onto rows that
+    # already existed; rows under any other name are left as they are.
+    import importlib
+
+    from django.apps import apps as django_apps
+
+    migration = importlib.import_module("core.migrations.0053_ehrvendor_sign_in_settings")
+    EhrVendor.objects.create(name="Epic Production")
+    EhrVendor.objects.create(name="Oracle Health Sandbox", extra_scopes="profile")
+    EhrVendor.objects.create(name="Other EHR")
+
+    migration.set_sign_in_defaults(django_apps, None)
+
+    by_name = {vendor.name: vendor.sign_in_settings for vendor in EhrVendor.objects.all()}
+    assert by_name["Epic Production"] == EhrVendor.EPIC_DEFAULTS
+    assert by_name["Oracle Health Sandbox"].extra_scopes == "profile patient/Binary.read"
+    assert by_name["Other EHR"] == SignInSettings()
