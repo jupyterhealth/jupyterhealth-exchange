@@ -32,14 +32,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH="/app/.venv/bin:$PATH"
 
-# Non-root user (fixed high uid) owns the application directory.
-RUN groupadd --gid 10001 app \
-    && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin app
+# Non-root user with a fixed id, 1000 unless APP_UID is set at build time (the same
+# argument as the JHE image). It owns the application directory.
+ARG APP_UID=1000
+RUN groupadd --gid ${APP_UID} app \
+    && useradd --uid ${APP_UID} --gid ${APP_UID} --create-home --shell /usr/sbin/nologin app
 
 WORKDIR /app
 
 # Copy the fully built application (including the .venv) from the builder.
-COPY --from=builder --chown=10001:10001 /app /app
+COPY --from=builder --chown=${APP_UID}:${APP_UID} /app /app
 
 # Remove the system package manager from the runtime image to shrink the RCE
 # blast radius. The app runs from the prebuilt /app/.venv on PATH and needs no
@@ -48,7 +50,7 @@ COPY --from=builder --chown=10001:10001 /app /app
 # Done while still root, before dropping to the non-root user.
 RUN /usr/local/bin/python -m pip uninstall -y pip setuptools wheel 2>/dev/null || true
 
-USER 10001
+USER ${APP_UID}
 
 EXPOSE 8401
 

@@ -33,8 +33,18 @@ RUN --mount=type=cache,target=${XDG_CACHE_DIR} \
 ARG TARGETARCH
 ADD --chmod=755 https://github.com/aptible/supercronic/releases/download/v0.2.29/supercronic-linux-${TARGETARCH} /usr/local/bin/supercronic
 
+# The application runs as an unprivileged user with a fixed id, 1000 unless APP_UID is set
+# at build time. The code stays owned by root, so it is read-only to that user; /data is
+# writable.
+ARG APP_UID=1000
+RUN groupadd --gid ${APP_UID} app \
+ && useradd --uid ${APP_UID} --gid ${APP_UID} --create-home --shell /usr/sbin/nologin app \
+ && chown ${APP_UID}:${APP_UID} /data
+
 COPY . /code
 RUN python manage.py collectstatic --no-input
+
+USER ${APP_UID}
 
 EXPOSE 8000
 
