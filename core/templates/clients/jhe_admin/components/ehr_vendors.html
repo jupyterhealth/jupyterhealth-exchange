@@ -217,7 +217,7 @@
                         {{name}} <span class="text-muted">({{locations.length}})</span>
                         {{#if overrideLabel}}<span class="badge text-bg-info">{{overrideLabel}}</span>{{/if}}
                         <button type="button" class="btn btn-link btn-sm p-0 ms-1" data-brandid="{{id}}"
-                          onclick="event.preventDefault(); nav('ehrs', {brandId: this.dataset.brandid, update: true})"
+                          onclick="event.preventDefault(); openEhrBrand(this.dataset.brandid)"
                         >Client settings</button>
                       </summary>
                       <ul class="icon-bullet-list">

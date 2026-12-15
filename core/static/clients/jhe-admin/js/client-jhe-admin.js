@@ -2566,10 +2566,21 @@ function copyEhrClientText(text, button) {
 }
 
 // The brand override modal returns to its vendor's detail view, where the brand was picked.
-async function closeEhrBrand(vendorId) {
+// Moving between the vendor and brand modals: the open modal must be fully hidden before nav()
+// replaces the page, or its backdrop is left behind with nothing to remove it and the page stays
+// blocked after the next modal closes.
+async function hideCrudModalThen(route, params) {
   crudModal.hide();
   await new Promise((resolve) => setTimeout(resolve, 600)); // wait for the modal to hide
-  await nav("ehrs", { id: vendorId, read: true });
+  await nav(route, params);
+}
+
+async function openEhrBrand(brandId) {
+  await hideCrudModalThen("ehrs", { brandId: brandId, update: true });
+}
+
+async function closeEhrBrand(vendorId) {
+  await hideCrudModalThen("ehrs", { id: vendorId, read: true });
 }
 
 async function updateEhrBrand(id, vendorId) {
