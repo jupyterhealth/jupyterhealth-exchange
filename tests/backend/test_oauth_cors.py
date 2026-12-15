@@ -18,6 +18,7 @@ def test_cors_header_present_on_oauth_paths(client):
 
 
 def test_no_cors_header_outside_oauth(client):
-    resp = client.get("/health")
+    # A path that reaches this middleware: /health is answered before it.
+    resp = client.get("/.well-known/assetlinks.json")
     assert resp.status_code == 200
     assert "Access-Control-Allow-Origin" not in resp.headers

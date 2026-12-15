@@ -1,5 +1,39 @@
+from collections.abc import Callable
+from typing import Final
+
 from django.conf import settings
-from django.http import HttpResponse
+from django.http import HttpRequest, HttpResponse, JsonResponse
+from django.http.response import HttpResponseBase
+
+# Matched exactly, so "/health/", "/healthz" and "/health/x" go through the chain like any
+# other path.
+HEALTH_PATH: Final = "/health"
+HEALTH_METHODS: Final = frozenset({"GET", "HEAD"})
+
+
+class HealthCheckMiddleware:
+    """``GET /health`` and ``HEAD /health``: the liveness probe, answered before the chain runs.
+
+    An AWS Application Load Balancer probes each target with the target's private IP address
+    as the Host header, and has no setting to send another. ``CommonMiddleware`` turns that
+    into a 400 under ``ALLOWED_HOSTS`` before any view runs, so every container would read as
+    unhealthy. First in ``MIDDLEWARE``, this answers the probe whatever its Host, with no
+    database access. Nothing after it runs, so the response carries none of the security
+    middleware's headers. Any other path, and any other method on this one, goes through the
+    chain as before.
+    """
+
+    def __init__(self, get_response: Callable[[HttpRequest], HttpResponseBase]) -> None:
+        self.get_response = get_response
+
+    def __call__(self, request: HttpRequest) -> HttpResponseBase:
+        # path_info is what URL routing matches, so the probe stays where the route was.
+        if request.path_info == HEALTH_PATH and request.method in HEALTH_METHODS:
+            response = JsonResponse({"status": "ok", "version": settings.JHE_VERSION})
+            # CommonMiddleware sets this for every other response; it does not run here.
+            response.headers["Content-Length"] = str(len(response.content))
+            return response
+        return self.get_response(request)
 
 
 class OAuthCorsMiddleware:
