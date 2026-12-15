@@ -1,15 +1,13 @@
+from django.core.exceptions import ValidationError
 from django.db import models
-from jsonschema import ValidationError
+
+from core.services.jhe_settings import SettingValueType, validate_setting
 
 
 class JheSetting(models.Model):
-    JHE_SETTING_VALUE_TYPES = {
-        "string": "string",
-        "int": "int",
-        "bool": "bool",
-        "float": "float",
-        "json": "json",
-    }
+    # Built from SettingValueType's plain string values, so the dict and the field's choices
+    # match what the migrations recorded.
+    JHE_SETTING_VALUE_TYPES = {t.value: t.value for t in SettingValueType}
 
     key = models.CharField(null=False, blank=False, unique=True)
 
@@ -32,6 +30,15 @@ class JheSetting(models.Model):
             "json": self.value_json,
         }[self.value_type]
 
+    def clean(self) -> None:
+        # Runs on both edit paths: the REST serializer calls full_clean(), and the Django admin's
+        # ModelForm does so itself. Registered keys (core.services.jhe_settings) must have their
+        # declared type and pass their validator; unregistered keys are not checked. An unknown
+        # value_type has already failed field validation, and get_value() cannot read it.
+        if self.value_type not in self.JHE_SETTING_VALUE_TYPES:
+            return
+        validate_setting(self.key, self.value_type, self.get_value())
+
     def set_value(self, value_type: str, value):
         self.value_type = value_type
 
@@ -49,7 +56,7 @@ class JheSetting(models.Model):
             try:
                 self.value_int = int(value)
             except (TypeError, ValueError):
-                raise ValidationError({"value": "Invalid int"})
+                raise ValidationError({"value_int": "Invalid int"})
 
         elif value_type == "bool":
             # Accept booleans or common strings
@@ -62,17 +69,17 @@ class JheSetting(models.Model):
                 elif v in ("false", "0", "no", "n", "off"):
                     self.value_bool = False
                 else:
-                    raise ValidationError({"value": "Invalid bool"})
+                    raise ValidationError({"value_bool": "Invalid bool"})
             elif isinstance(value, (int, float)) and value in (0, 1):
                 self.value_bool = bool(value)
             else:
-                raise ValidationError({"value": "Invalid bool"})
+                raise ValidationError({"value_bool": "Invalid bool"})
 
         elif value_type == "float":
             try:
                 self.value_float = float(value)
             except (TypeError, ValueError):
-                raise ValidationError({"value": "Invalid float"})
+                raise ValidationError({"value_float": "Invalid float"})
 
         elif value_type == "json":
             # DRF will usually give you dict/list already
