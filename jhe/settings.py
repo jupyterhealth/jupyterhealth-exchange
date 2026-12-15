@@ -1,6 +1,7 @@
 import logging
 import os
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path, PosixPath
 from urllib.parse import urlparse
 
@@ -309,11 +310,35 @@ EMAIL_PORT = int(os.getenv("SMTP_PORT", 587))
 EMAIL_USE_TLS = True
 DEFAULT_FROM_EMAIL = "support@jhe.org"
 
-EMAIL_BACKEND = (
-    "django.core.mail.backends.console.EmailBackend"
-    if not EMAIL_HOST
-    else "django.core.mail.backends.smtp.EmailBackend"
-)
+
+class OutgoingMail(StrEnum):
+    """Where outgoing mail goes. Each value is the Django mail backend that sends it there."""
+
+    RELAY = "django.core.mail.backends.smtp.EmailBackend"
+    LOG = "django.core.mail.backends.console.EmailBackend"
+    DISCARD = "django.core.mail.backends.dummy.EmailBackend"
+
+
+def outgoing_mail(smtp_host: str | None, debug: bool, log_without_relay: bool) -> OutgoingMail:
+    """The relay when there is one. Without one, mail goes to the log only in development or
+    when the install asks for it, because each message carries its recipient's address and
+    its links and login codes. Otherwise it is discarded."""
+    if smtp_host:
+        return OutgoingMail.RELAY
+    if debug or log_without_relay:
+        return OutgoingMail.LOG
+    return OutgoingMail.DISCARD
+
+
+EMAIL_BACKEND = outgoing_mail(EMAIL_HOST, DEBUG, env_flag("SMTP_LOG_WITHOUT_RELAY")).value
+if EMAIL_BACKEND == OutgoingMail.DISCARD:
+    # Logged by every process that loads the settings: each gunicorn worker and each
+    # management command. It names no recipient, subject or body.
+    logging.getLogger(__name__).warning(
+        "Outgoing mail (invitations, verification links, login codes) is discarded: SMTP_HOST is "
+        "unset and DEBUG is off. Set SMTP_HOST to send it, or SMTP_LOG_WITHOUT_RELAY=true to print "
+        "it to the log instead."
+    )
 
 # Password validation
 # https://docs.djangoproject.com/en/5.0/ref/settings/#auth-password-validators

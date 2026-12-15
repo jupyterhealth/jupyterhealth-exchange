@@ -211,6 +211,8 @@ behind such a proxy sets through the environment:
 | --- | --- |
 | `SITE_URL` | The public URL. `ALLOWED_HOSTS` (comma-separated) defaults to its host name. |
 | `SECURE_HSTS_SECONDS` | Sends `Strict-Transport-Security` on HTTPS responses (`31536000` for a year); off when unset. `SECURE_HSTS_INCLUDE_SUBDOMAINS=true` extends it to subdomains. |
+| `SMTP_HOST` | The mail relay, with `SMTP_PORT` (default `587`), `SMTP_USER` and `SMTP_PASSWORD`. When unset, mail (invitations, verification links, login codes) is printed to the log if `DEBUG` is on, and otherwise discarded, with a warning at startup. |
+| `SMTP_LOG_WITHOUT_RELAY` | `true` prints mail to the log when `SMTP_HOST` is unset, with its recipient addresses, links and login codes. No effect when `SMTP_HOST` is set. |
 
 ## Contributing
 
