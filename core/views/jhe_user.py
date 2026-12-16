@@ -43,7 +43,11 @@ class JheUserViewSet(ModelViewSet):
             serializer = JheUserSerializer(request.user, many=False)
         data = serializer.data
         if hasattr(request.user, "practitioner_profile"):
-            data["settings"] = request.user.practitioner_profile.settings
+            practitioner = request.user.practitioner_profile
+            data["settings"] = practitioner.settings
+            # Admins edit the name on the Practitioner, so prefer it over the JheUser copy.
+            data["first_name"] = practitioner.name_given or request.user.first_name
+            data["last_name"] = practitioner.name_family or request.user.last_name
         return Response(data)
 
     @action(detail=False, methods=["GET"])
