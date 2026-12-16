@@ -39,6 +39,8 @@ def test_loading_overlay_is_a_status_not_a_modal(db, client):
         ("/accounts/login/", "username", "email"),
         ("/accounts/login/", "password", "current-password"),
         ("/accounts/login-otp/", "email", "email"),
+        ("/accounts/signup/", "first_name", "given-name"),
+        ("/accounts/signup/", "last_name", "family-name"),
         ("/accounts/signup/", "email", "email"),
         ("/accounts/signup/", "password", "new-password"),
         ("/accounts/signup/", "password2", "new-password"),
