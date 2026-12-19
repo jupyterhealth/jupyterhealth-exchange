@@ -1,4 +1,5 @@
-import { describe, test, expect, beforeAll, beforeEach, jest } from "@jest/globals";
+import { describe, test, expect, afterEach, beforeAll, beforeEach, jest } from "@jest/globals";
+import { getByRole, waitFor } from "@testing-library/dom";
 const fs = require("fs");
 const path = require("path");
 
@@ -116,6 +117,10 @@ describe("eppImportFailure", () => {
 });
 
 describe("pfClient.connect on the EHR page", () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
   test("renders the picker at rail step 1, then the scope picker, then authorizes with the brand's own client id and chosen scopes", async () => {
     renderPickerPage();
     window.storeToken("tok");
@@ -202,6 +207,59 @@ describe("pfClient.connect on the EHR page", () => {
     input.dispatchEvent(new Event("input"));
     await new Promise((resolve) => setTimeout(resolve, 250));
     expect(status.textContent).toBe("No hospitals found. Try a different name, city, or state.");
+  });
+
+  test.each([
+    [
+      "throws",
+      (error) => {
+        throw error;
+      },
+    ],
+    ["rejects", (error) => Promise.reject(error)],
+  ])("shows a retryable inline error when SMART authorize %s", async (failure, fail) => {
+    renderPickerPage();
+    window.storeToken("tok");
+    const row = {
+      id: 9,
+      brandName: "Example Hospital",
+      fhirBaseUrl: "https://hospital.example/FHIR/R4",
+      ehrClientId: "example-client",
+      supportedScopes: "patient/Patient.read patient/Condition.read",
+    };
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => ({ results: [row] }) });
+    const error = new Error("Mock SMART startup failure");
+    const authorize = jest.fn().mockImplementationOnce(() => fail(error)).mockResolvedValue(undefined);
+    global.FHIR = { oauth2: { authorize } };
+    const logError = jest.spyOn(console, "error").mockImplementation(() => {});
+
+    await window.pfClient.connect({ id: 5, name: "EHR Patient Portal" });
+    document.querySelector("#hospital-results [data-brand-result]").click();
+    const scopePicker = document.getElementById("scope-picker");
+    const [demographics, conditions] = scopePicker.querySelectorAll("input[type=checkbox]");
+    const continueButton = getByRole(scopePicker, "button", { name: "Continue" });
+    conditions.click();
+    continueButton.focus();
+    continueButton.click();
+    if (failure === "rejects") continueButton.click();
+
+    const alert = getByRole(scopePicker, "alert");
+    await waitFor(() =>
+      expect(alert).toHaveTextContent("We couldn't connect to your healthcare organization. Try again.")
+    );
+    expect(alert).toBeVisible();
+    expect(logError).toHaveBeenCalledWith("EHR Patient Portal authorization failed:", error);
+    expect(continueButton).toBeEnabled();
+    expect(continueButton).toHaveFocus();
+    expect(demographics).toBeChecked();
+    expect(conditions).not.toBeChecked();
+    expect(authorize).toHaveBeenCalledTimes(1);
+
+    continueButton.click();
+
+    expect(alert).toBeEmptyDOMElement();
+    expect(authorize).toHaveBeenCalledTimes(2);
+    expect(authorize.mock.calls[1][0]).toEqual(authorize.mock.calls[0][0]);
   });
 
   test("ignores a slower earlier search response so the list and count match the current query", async () => {
