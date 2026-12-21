@@ -130,6 +130,8 @@ jobs:
 
       - name: Run OW->JHE contract test
         run: |
+          # The test skips without these, so fail here if seeding missed any.
+          : "${OW_URL:?}" "${OW_USER_ID:?}" "${OW_API_KEY:?}"
           python -m pytest tests/contract/test_ow_contract.py \
             -v \
             --tb=short \

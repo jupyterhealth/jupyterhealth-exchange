@@ -7,20 +7,13 @@ from the local registry so non-compliant values (e.g. a non-liter unit) are reje
 with a ValidationError rather than silently accepted or failing to resolve the $ref.
 """
 
-import json
-
 import pytest
-from django.conf import settings
 from jsonschema import ValidationError
 
-from core.utils import validate_with_registry
+from core.utils import code_to_schema, validate_with_registry
 
-FVC_BODY_SCHEMA = json.loads(
-    (settings.DATA_DIR_PATH.schemas_data / "schema-omh_forced-vital-capacity_1-0.json").read_text()
-)
-FEV1_BODY_SCHEMA = json.loads(
-    (settings.DATA_DIR_PATH.schemas_data / "schema-omh_forced-expiratory-volume-1-second_1-0.json").read_text()
-)
+FVC_BODY_SCHEMA = code_to_schema("omh:forced-vital-capacity:1.0")
+FEV1_BODY_SCHEMA = code_to_schema("omh:forced-expiratory-volume-1-second:1.0")
 
 
 def _fvc_body(**overrides):
