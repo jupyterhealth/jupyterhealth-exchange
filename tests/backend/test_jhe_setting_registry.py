@@ -168,6 +168,39 @@ def test_api_accepts_a_good_value_for_a_registered_key(superuser_client, saved):
     assert r.json()["resolvedValue"] == 30
 
 
+@pytest.mark.parametrize("value", [True, False, 1.9, 0.5], ids=["true", "false", "1.9", "0.5"])
+@pytest.mark.parametrize("key", [EXPIRATION_DAYS, "free.form.int"], ids=["registered", "unregistered"])
+def test_api_refuses_a_bool_or_a_fraction_for_an_int_row(superuser_client, saved, key, value):
+    # Refused before int() can turn it into a whole number nobody sent (true -> 1, 1.9 -> 1),
+    # which a registered validator would then accept. The stored value survives the refusal.
+    setting = saved(key, "int", 7)
+    r = superuser_client.patch(f"/api/v1/jhe_settings/{setting.id}", {"value": value})
+    assert r.status_code == 400, r.text
+    assert r.json()["value"] == ["Invalid int"]
+    setting.refresh_from_db()
+    assert setting.value_int == 7
+
+
+def test_api_create_refuses_a_bool_for_an_int_row(superuser_client, db):
+    r = superuser_client.post("/api/v1/jhe_settings", {"key": EXPIRATION_DAYS, "valueType": "int", "value": True})
+    assert r.status_code == 400, r.text
+    assert not JheSetting.objects.filter(key=EXPIRATION_DAYS).exists()
+
+
+@pytest.mark.parametrize("value", ["30", 30, 30.0], ids=["string", "int", "whole float"])
+def test_api_stores_a_whole_number_however_it_is_spelled(superuser_client, saved, value):
+    setting = saved(EXPIRATION_DAYS, "int", 7)
+    r = superuser_client.patch(f"/api/v1/jhe_settings/{setting.id}", {"value": value})
+    assert r.status_code == 200, r.text
+    setting.refresh_from_db()
+    assert setting.value_int == 30
+
+
+def test_an_infinite_float_is_not_an_int():
+    with pytest.raises(ValidationError):
+        JheSetting(key="free.form.int").set_value("int", float("inf"))
+
+
 def test_api_create_validates_a_registered_key(superuser_client, db):
     r = superuser_client.post("/api/v1/jhe_settings", {"key": EXPIRATION_DAYS, "valueType": "int", "value": 0})
     assert r.status_code == 400, r.text

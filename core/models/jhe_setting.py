@@ -53,6 +53,11 @@ class JheSetting(models.Model):
             self.value_string = "" if value is None else str(value)
 
         elif value_type == "int":
+            # int() would turn JSON true into 1 and 1.9 into 1, so the row would hold a value
+            # nobody sent, and a registered key's validator would only ever see the 1. A float
+            # with no fractional part (3.0) is a whole number and is kept; an infinite one is not.
+            if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+                raise ValidationError({"value_int": "Invalid int"})
             try:
                 self.value_int = int(value)
             except (TypeError, ValueError):
