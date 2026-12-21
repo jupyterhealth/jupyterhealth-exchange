@@ -35,8 +35,21 @@ beforeEach(() => {
   // The scope picker's catalog + always-required plumbing scopes, normally injected by server-settings.js.
   global.CONSTANTS = {
     EHR_SUPPORTED_SCOPES: { "patient/Patient.read": "Demographics", "patient/Condition.read": "Conditions" },
-    EHR_PATIENT_PORTAL_BASE_SCOPES: "openid profile launch/patient",
+    EHR_PATIENT_PORTAL_BASE_SCOPES: "openid fhirUser launch/patient",
   };
+});
+
+describe("eppSignInScopes", () => {
+  test("is the base scopes, then the vendor row's extras, then the chosen record types, each once", () => {
+    expect(window.eppSignInScopes("openid fhirUser launch/patient", "profile", ["patient/Patient.read"])).toBe(
+      "openid fhirUser launch/patient profile patient/Patient.read",
+    );
+    // A row with no extras (the column is blank, or the search row predates it).
+    expect(window.eppSignInScopes("openid launch/patient", "", ["patient/Patient.read"])).toBe("openid launch/patient patient/Patient.read");
+    expect(window.eppSignInScopes("openid launch/patient", undefined, [])).toBe("openid launch/patient");
+    // An extra that repeats a base scope is not sent twice.
+    expect(window.eppSignInScopes("openid launch/patient", "openid  profile", [])).toBe("openid launch/patient profile");
+  });
 });
 
 describe("eppSearchBrands", () => {
@@ -133,6 +146,7 @@ describe("pfClient.connect on the EHR page", () => {
                 addressText: "WI",
                 ehrClientId: "brand-cid",
                 supportedScopes: "patient/Patient.read patient/Condition.read",
+                extraScopes: "profile",
               },
             ],
           }),
@@ -169,7 +183,8 @@ describe("pfClient.connect on the EHR page", () => {
     const arg = authorize.mock.calls[0][0];
     expect(arg.iss).toBe("https://epic/FHIR/R4");
     expect(arg.clientId).toBe("brand-cid");
-    expect(arg.scope).toBe("openid profile launch/patient patient/Patient.read patient/Condition.read");
+    // Base scopes, then the vendor row's extras (profile, from EhrVendor.extra_scopes), then what the patient chose.
+    expect(arg.scope).toBe("openid fhirUser launch/patient profile patient/Patient.read patient/Condition.read");
     expect(window.sessionStorage.getItem("ehr_patient_portal_brand_location_id")).toBe("9");
     expect(JSON.parse(window.sessionStorage.getItem("ehr_patient_portal_accepted_scopes"))).toEqual([
       "patient/Patient.read",
@@ -260,7 +275,7 @@ describe("pfClient.connect on the EHR page", () => {
     main.querySelectorAll("#scope-picker-list input[type=checkbox]")[1].click();
     document.getElementById("scope-picker-continue").click();
 
-    expect(authorize.mock.calls[0][0].scope).toBe("openid profile launch/patient patient/Patient.read");
+    expect(authorize.mock.calls[0][0].scope).toBe("openid fhirUser launch/patient patient/Patient.read");
   });
 
   test("stores the data source being connected, so the callback registers records against that source", async () => {

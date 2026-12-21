@@ -107,7 +107,7 @@ def _parse_limit(raw):
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def brands_search(request):
-    """GET /api/v1/ehr-patient-portal/brands?q=&state=&postal=&limit= -- searches facilities by name/city/brand (`q`) and state/postal; each result carries the brand's fhir_base_url (the SMART `iss`) plus its vendor's ehr_client_id/supported_scopes, everything the browser needs to authorize."""
+    """GET /api/v1/ehr-patient-portal/brands?q=&state=&postal=&limit= -- searches facilities by name/city/brand (`q`) and state/postal; each result carries the brand's fhir_base_url (the SMART `iss`) plus its vendor's ehr_client_id, supported_scopes and sign-in settings, everything the browser needs to authorize."""
     qs = EhrBrandLocation.objects.select_related("brand__vendor")
 
     q = (request.query_params.get("q") or "").strip()
@@ -146,6 +146,8 @@ def brands_search(request):
             "fhir_base_url": loc.brand.fhir_base_url,
             "ehr_client_id": loc.brand.vendor.ehr_client_id,
             "supported_scopes": loc.brand.vendor.supported_scopes,
+            "skip_type_checklist": loc.brand.vendor.skip_type_checklist,
+            "extra_scopes": loc.brand.vendor.extra_scopes,
         }
         for loc in qs
     ]
