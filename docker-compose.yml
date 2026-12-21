@@ -56,6 +56,10 @@ services:
     build: .
     image: jhe-dev:local
     pull_policy: never # local-only image: build it, never look for it in a registry
+    # The image runs as user 1000, but here the repository is bind-mounted over /code and
+    # the entrypoint writes into it. On Linux a bind mount keeps the host's file owners,
+    # which need not be 1000, so this stack runs as root, as it always has.
+    user: root
     # Dev-only entrypoint: migrate, then seed if the database is empty.
     entrypoint: ["sh", "/code/compose/jhe-entrypoint.sh"]
     command: ["python", "manage.py", "runserver", "0.0.0.0:${JHE_PORT:-8000}"]
@@ -89,6 +93,7 @@ services:
     # No `build:` here: `jhe` builds jhe-dev:local and this service reuses it.
     image: jhe-dev:local
     pull_policy: never
+    user: root # as `jhe`: the repository is bind-mounted over /code
     # Same entrypoint as `jhe`, for the OIDC key it exports. Waiting for `jhe` to be healthy
     # (below) means the key exists and the migrate inside it is a no-op.
     entrypoint: ["sh", "/code/compose/jhe-entrypoint.sh"]

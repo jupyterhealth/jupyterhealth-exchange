@@ -202,6 +202,17 @@ Entities are based on the [HL7 FHIR model](https://build.fhir.org/), a widely us
 
 ## Running in Production
 
+The image runs as user and group 1000, not as root. The code in `/code` is read-only to that
+user and `/data` is writable. Build with `--build-arg APP_UID=<id>` for another id; the MCP
+image in `mcp_server/` takes the same argument and also runs as 1000. A container started as
+any other user needs a volume writable by that user at every path it writes to.
+
+Upgrading from an image that ran as root (the MCP image ran as 10001): every volume mounted
+into the container must be writable by user 1000. Files the old container wrote there keep
+their owner, so change it first, for example with `chown -R 1000:1000` on the volume. Installs
+from the [Helm chart](https://github.com/jupyterhealth/helm-charts) already run as user 1000
+and need no change.
+
 The web app must be served over HTTPS for any hostname other than localhost (the browser OIDC
 client requires it). The image serves plain HTTP and expects a reverse proxy or load balancer
 to terminate TLS and send `X-Forwarded-Proto`, which the settings honour. Settings a deployment

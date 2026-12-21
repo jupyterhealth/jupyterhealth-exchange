@@ -46,8 +46,11 @@ jobs:
         include:
           - image_name: ${{ github.repository }}
             context: .
+            # Run in the built image: the user it runs as, and what that user can write.
+            check: test "$(id -u):$(id -g)" = 1000:1000 && ! test -w /code && test -w /data
           - image_name: ${{ github.repository }}-mcp
             context: mcp_server
+            check: test "$(id -u):$(id -g)" = 1000:1000
 
     runs-on: ubuntu-24.04
     permissions:
@@ -136,3 +139,9 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           context: ${{ matrix.context }}
+
+      - name: Check the image runs as an unprivileged user
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ matrix.image_name }}@${{ steps.push.outputs.digest }}
+          CHECK: ${{ matrix.check }}
+        run: docker run --rm "$IMAGE" sh -c "$CHECK"
