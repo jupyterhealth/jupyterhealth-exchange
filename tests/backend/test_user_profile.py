@@ -438,3 +438,35 @@ class TestProfileRegressions:
         r2 = patient_client.get(PROFILE_URL).json()
         assert r1.keys() == r2.keys()
         assert r1["patient"].keys() == r2["patient"].keys()
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# PRACTITIONER NAME
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+@pytest.mark.django_db
+class TestPractitionerProfileName:
+    """The name lives on both JheUser and Practitioner; admins edit the Practitioner one."""
+
+    def _profile_name(self, user):
+        client = APIClient()
+        client.force_authenticate(JheUser.objects.get(id=user.id))
+        profile = client.get(PROFILE_URL).json()
+        return profile["firstName"], profile["lastName"]
+
+    def test_profile_shows_the_name_an_admin_sets(self, user, superuser_client):
+        r = superuser_client.patch(
+            f"/api/v1/practitioners/{user.practitioner.id}",
+            {"nameGiven": "Alice", "nameFamily": "Smith"},
+            format="json",
+        )
+        assert r.status_code == 200
+        assert self._profile_name(user) == ("Alice", "Smith")
+
+    def test_profile_falls_back_to_the_user_name(self, user):
+        JheUser.objects.filter(id=user.id).update(first_name="Alice", last_name="Smith")
+        practitioner = user.practitioner
+        practitioner.name_given = practitioner.name_family = None
+        practitioner.save()
+        assert self._profile_name(user) == ("Alice", "Smith")

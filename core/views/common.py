@@ -150,8 +150,6 @@ def signup(request):
             # Get user type from form, default to 'practitioner' if not set
             user_type = form.cleaned_data.get("user_type") or "practitioner"
             user.set_password(password)
-            user.first_name = "NONE"
-            user.last_name = "NONE"
             user.user_type = user_type  # Set user type (patient or practitioner)
             user.save()
             new_user = authenticate(email=user.email, password=password)

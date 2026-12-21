@@ -7,11 +7,13 @@ User = get_user_model()
 
 
 class UserRegistrationForm(forms.ModelForm):
+    first_name = forms.CharField(label="First Name", max_length=150)
+    last_name = forms.CharField(label="Last Name", max_length=150)
     password = forms.CharField(label="Password")
 
     class Meta:
         model = User
-        fields = ["email", "password"]
+        fields = ["first_name", "last_name", "email", "password"]
 
     def clean(self, *args, **kwargs):
         email = self.cleaned_data.get("email")
