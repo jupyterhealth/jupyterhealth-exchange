@@ -194,6 +194,9 @@ REST_FRAMEWORK = {
 }
 
 MIDDLEWARE = [
+    # GET /health first, so a probe is answered whatever its Host header, before
+    # CommonMiddleware's ALLOWED_HOSTS check and with no database access.
+    "core.middleware.HealthCheckMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
     # Permissive CORS for /o/ so browser-based OAuth clients (e.g. the
     # tests/patient-access-client demo on another origin) can read the token

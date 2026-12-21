@@ -212,6 +212,12 @@ behind such a proxy sets through the environment:
 | `SITE_URL` | The public URL. `ALLOWED_HOSTS` (comma-separated) defaults to its host name. |
 | `SECURE_HSTS_SECONDS` | Sends `Strict-Transport-Security` on HTTPS responses (`31536000` for a year); off when unset. `SECURE_HSTS_INCLUDE_SUBDOMAINS=true` extends it to subdomains. |
 
+The health check is `GET /health` (or `HEAD`). It answers 200 with `{"status": "ok", "version":
+"<JHE version>"}` whatever the Host header, and without the database. An AWS Application Load
+Balancer, which sends the target's private IP address as the Host, can probe it with
+`ALLOWED_HOSTS` left as it is. The response carries none of the security headers the rest of
+the app sends.
+
 ## Contributing
 
 See [doc](https://jupyterhealth.github.io/software-documentation/) for test requirements, coding standards, and PR checklist.
