@@ -33,7 +33,8 @@ SMTP_PASSWORD=...
 ```
 
 With `SMTP_HOST` unset (the default), emails such as patient invitations, signup
-verification and one-time login codes are printed to `docker compose logs jhe` instead.
+verification and one-time login codes are printed to `docker compose logs jhe` instead,
+because `jhe.env` turns `DEBUG` on. Outside development, mail without a relay is discarded.
 
 Open Wearables and EHR client credentials are runtime settings (`JheSetting` rows,
 editable under System Settings when logged in as `admin@example.com`), not env vars.
