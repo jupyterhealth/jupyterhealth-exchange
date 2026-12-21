@@ -68,6 +68,17 @@ jhe-mcp-http
 
 Set the required environment variables before starting (see the [Configuration reference](https://jupyterhealth.github.io/software-documentation/jhe/mcp-server#configuration) in the docs), or create a `.env` file and load it into your shell.
 
+### HTTPS
+
+The server speaks plain HTTP unless it is given a certificate and key, for example to keep traffic encrypted between a load balancer and the container. The deployment provides both files; the server does not create them.
+
+| Variable | Purpose |
+| --- | --- |
+| `MCP_SSL_CERTFILE` | Path to the PEM certificate, or certificate chain, the server presents. |
+| `MCP_SSL_KEYFILE` | Path to its PEM private key, without a passphrase. |
+
+Set both or neither. With only one set, the server refuses to start. The JHE container gets the same from gunicorn: `GUNICORN_CMD_ARGS="--certfile=<cert> --keyfile=<key>"`.
+
 ---
 
 ## Tools
