@@ -7,7 +7,7 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.core.management import call_command
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.db import connection, transaction
 from django.utils import timezone
 from django.utils.crypto import get_random_string
@@ -43,6 +43,7 @@ from core.models import (
     StudyScopeRequest,
     apply_jhe_extensions,
 )
+from core.services import mcp_oauth_client
 from core.utils import generate_observation_value_attachment_data
 
 fake = Faker()
@@ -852,39 +853,20 @@ class Command(BaseCommand):
         )
 
     def seed_mcp_broker_application(self):
-        """Seed the JHE MCP Server broker as a confidential OAuth client.
+        """The MCP server's confidential OAuth client, made as `manage.py sync_mcp_oauth_client` makes it.
 
-        Credentials come from the environment (mirroring how the broker reads
-        its own JHE_CLIENT_ID / JHE_CLIENT_SECRET), so no secret is committed to
-        the repo. Skipped when they are not set — e.g. local or CI seeds that
-        don't run the broker. The broker is the one client that needs
-        ``skip_authorization=True`` recorded in code so a reseed reproduces the
-        no-consent-prompt behavior.
+        Credentials come from MCP_OAUTH_CLIENT_ID, MCP_OAUTH_CLIENT_SECRET and
+        MCP_OAUTH_REDIRECT_URI, so no secret is committed to the repo. Skipped when any of them is
+        not set, e.g. local or CI seeds that don't run the MCP server.
         """
-        client_id = os.environ.get("MCP_OAUTH_CLIENT_ID")
-        client_secret = os.environ.get("MCP_OAUTH_CLIENT_SECRET")
-        if not (client_id and client_secret):
-            self._skip("MCP_OAUTH_CLIENT_ID/SECRET not set")
-            return
-        redirect_uri = os.environ.get("MCP_OAUTH_REDIRECT_URI", "http://localhost:8401/oauth/callback")
-        # django-oauth-toolkit hashes the plaintext on save (hash_client_secret
-        # defaults to True); the broker authenticates by sending the matching
-        # plaintext from its own env. Set it explicitly to mirror
-        # seed_oauth_application and make the behavior obvious.
-        get_application_model().objects.update_or_create(
-            name="JHE MCP Server",
-            defaults={
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "hash_client_secret": True,
-                "client_type": "confidential",
-                "authorization_grant_type": "authorization-code",
-                "redirect_uris": redirect_uri,
-                "skip_authorization": True,
-                "algorithm": "RS256",
-                "user_id": None,
-            },
-        )
+        try:
+            config = mcp_oauth_client.config_from_environ(os.environ)
+            if isinstance(config, mcp_oauth_client.Missing):
+                self._skip(str(config))
+                return
+            mcp_oauth_client.sync(config)
+        except mcp_oauth_client.ClientError as error:
+            raise CommandError(str(error)) from error
 
     def seed_sof_ehr_launch_application(self):
         """Seed the "SoF EHR Launch" confidential OAuth client used by /o/token-exchange.
