@@ -1,0 +1,408 @@
+"""run_job: the worker side of a pull, resumable by phase.
+
+    QUEUED / FETCHING               fetch every granted type, and its documents if a backend keeps
+                                    them, into the working directory
+    FETCHED / DELIVERING / RETRYING deliver to each backend on the job that is not yet done
+    DONE / FAILED                   terminal: credentials cleared, working directory deleted, the
+                                    hospital's patient id and the document list erased
+
+The job is saved after every step, every save fenced by the worker's lease. A retry after a
+delivery failure starts at `fetched` and never touches the EHR again; a resumed run whose working
+directory was lost (another machine, a redeploy) refetches while the token lives and fails
+honestly when it does not. A pull is all or nothing at the fetch: when the EHR's authorization
+ends before every granted type and document was fetched, the job fails and asks the patient to
+connect again, rather than delivering part of the record. Delivery is per backend: every backend
+on the job is required, each is retried on its own (three attempts, a minute then five minutes
+apart), one that is done is never run again, and nothing is rolled back. Scheduling and claiming
+are not its concern: the runner calls it under a lease, and `LeaseLost` from any save stops it
+without another write.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import secrets
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
+import requests
+from pydantic import SecretStr, ValidationError
+
+from .client import FhirClient, UrlPolicy
+from .documents.run import fetch_documents
+from .interfaces import (
+    KEEPS_DOCUMENTS,
+    ConsentCheck,
+    ConsentWithdrawn,
+    DeliveryFailed,
+    JobStore,
+    Spool,
+    SpoolHandle,
+    StorageBackend,
+)
+from .lease import Lease, LeaseLost
+from .log import JobLog, Phase, job_log, log_failure
+from .models import (
+    Delivery,
+    DeliveryStatus,
+    DocumentResult,
+    Job,
+    JobStatus,
+    OutcomeStatus,
+    PendingUpload,
+    SkipReason,
+    Source,
+)
+from .puller import FetchAborted, fetch_resources
+from .settings import PatientAccessSettings
+from .source_settings import SourceSettings
+from .vocab import BackendName, FailureCause, FailureKind
+
+AUTHORIZATION_ENDED = "The authorization ended before all your records were downloaded. Please connect again."
+COULD_NOT_DELIVER = "We could not deliver your records. Please contact your study team."
+
+# A delivery that fails is tried again after these waits, so an operator has time to fix a bucket
+# policy; one more failure after the last wait ends it. Three attempts in all.
+RETRY_WAITS: tuple[timedelta, ...] = (timedelta(minutes=1), timedelta(minutes=5))
+MAX_DELIVERY_ATTEMPTS = len(RETRY_WAITS) + 1
+
+
+def utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+SettingsProvider = Callable[[], PatientAccessSettings]
+"""The settings as they stand now; read once per attempt (JHE: from its `JheSetting` rows)."""
+SourceSettingsProvider = Callable[[Source], SourceSettings]
+"""The vendor's registration and query table for a pull's source (JHE: from its EhrVendor row by
+the source's vendor name). Raises KeyError when the vendor is no longer set up."""
+BackendFactory = Callable[[BackendName, PatientAccessSettings], StorageBackend]
+"""A backend built for one attempt from that attempt's settings."""
+
+
+@dataclass(frozen=True)
+class Deps:
+    """The worker's collaborators. A frozen dataclass, not a pydantic model: it holds Protocols
+    and callables, there is nothing to validate or serialise."""
+
+    jobs: JobStore
+    spool: Spool
+    settings_provider: SettingsProvider
+    source_settings: SourceSettingsProvider
+    backends: BackendFactory
+    consent: ConsentCheck
+    url_policy: UrlPolicy  # the host's choice, resolver included; the engine has no default
+    clock: Callable[[], datetime] = utcnow
+    http: requests.Session | None = None  # None: one per fetch, with the profile's retries
+
+
+def run_job(lease: Lease, deps: Deps) -> Job:
+    job = deps.jobs.get(lease.job_id)
+    if job.status.terminal:
+        return job
+    job.runs += 1
+    log = job_log(job, Phase.RUN)
+    try:
+        settings = deps.settings_provider()
+    except (ValidationError, ValueError, KeyError) as e:
+        # Nothing is lost: the next run reads the settings again, after the longest wait.
+        _wait(job, deps, lease, f"settings not usable: {type(e).__name__}", FailureCause.CONFIGURATION)
+        log.error("settings not usable (%s); will retry", type(e).__name__)
+        return job
+    if job.credentials.spool_key is None:
+        job.credentials.spool_key = SecretStr(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())
+    handle = deps.spool.open(
+        job.spool_ref or job.id, base64.urlsafe_b64decode(job.credentials.spool_key.get_secret_value())
+    )
+    job.spool_ref = handle.ref
+    job.retry_at = None
+    deps.jobs.save(job, lease)
+    try:
+        if job.runs > 1 and not _spool_intact(job, handle, deps, lease, log):
+            return job
+        if job.status in (JobStatus.QUEUED, JobStatus.FETCHING):
+            _fetch(job, handle, settings, deps, lease)
+        lease.check()
+        if job.status in (JobStatus.FETCHED, JobStatus.DELIVERING, JobStatus.RETRYING):
+            _deliver(job, handle, settings, deps, lease)
+    finally:
+        handle.close()
+    return job
+
+
+def _wait(job: Job, deps: Deps, lease: Lease, failure: str, cause: FailureCause) -> None:
+    """Leave the job as it is, to be picked up again after the longest retry wait."""
+    job.failure, job.failure_kind, job.failure_cause = failure, FailureKind.RETRY_LATER, cause
+    job.retry_at = deps.clock() + RETRY_WAITS[-1]
+    deps.jobs.save(job, lease)
+
+
+def _spool_intact(job: Job, handle: SpoolHandle, deps: Deps, lease: Lease, log: JobLog) -> bool:
+    """On resume, never trust the row's "ok" marks over the working directory: a machine that died
+    may have taken a local-disk directory with it. Lost types are refetched while the token
+    lives; once it has expired the job fails rather than delivering a silently incomplete pull."""
+    expected: dict[str, int] = {}
+    for o in job.outcomes:
+        if o.status is OutcomeStatus.OK:
+            expected[o.resource_type] = expected.get(o.resource_type, 0) + o.count
+    held = handle.index()
+    lost = sorted(t for t, n in expected.items() if n and held.types.get(t, 0) != n)
+    lost_blobs = frozenset(r.blob_id for r in job.documents.stored if r.blob_id not in held.blobs)
+    if not lost and not lost_blobs:
+        return True
+    if job.token_live(deps.clock()):
+        log.warning("working directory lost for %d types and %d documents; refetching", len(lost), len(lost_blobs))
+        job.status = JobStatus.FETCHING
+        for o in job.outcomes:
+            if o.resource_type in lost:
+                o.reset()
+        for t in lost:
+            handle.reset_type(t)
+        if lost_blobs:
+            job.documents.forget(lost_blobs)
+            job.documents.status = OutcomeStatus.PENDING
+        deps.jobs.save(job, lease)
+        return True
+    _fail_terminal(
+        job,
+        deps,
+        lease,
+        "The downloaded records were lost before they could be delivered and the authorization has expired. "
+        "Please connect again.",
+        FailureKind.RECONNECT,
+        FailureCause.AUTHORIZATION,
+    )
+    return False
+
+
+def _fetch(job: Job, handle: SpoolHandle, settings: PatientAccessSettings, deps: Deps, lease: Lease) -> None:
+    log = job_log(job, Phase.FETCH)
+    token = job.credentials.ehr_access_token
+    if token is None or not job.token_live(deps.clock()) or job.source.ehr_patient_id is None:
+        _fail_terminal(job, deps, lease, AUTHORIZATION_ENDED, FailureKind.RECONNECT, FailureCause.AUTHORIZATION)
+        return
+    try:
+        source_settings = deps.source_settings(job.source)
+    except KeyError:
+        _fail_terminal(
+            job,
+            deps,
+            lease,
+            f"{job.source.brand_name} is not available for connection any more.",
+            FailureKind.CONTACT_STUDY,
+            FailureCause.CONFIGURATION,
+        )
+        return
+    job.status = JobStatus.FETCHING
+    deps.jobs.save(job, lease)
+    client = FhirClient(
+        job.source.iss,
+        token,
+        source_settings.fetch,
+        job.token_expires_at,
+        deps.clock,
+        deps.http,
+        lease,
+        policy=deps.url_policy,
+    )
+    save = lambda: deps.jobs.save(job, lease)  # noqa: E731 - a closure over the job, passed down
+    try:
+        complete = fetch_resources(job, handle, source_settings, client, save, log)
+        if not complete:
+            job.documents.status = OutcomeStatus.ERROR
+            job.documents.error = "authorization ended before documents were fetched"
+        elif not any(b in KEEPS_DOCUMENTS for b in job.backends):
+            # Fetch follows storage: no backend on this job keeps documents, so none are downloaded.
+            job.documents.status = OutcomeStatus.SKIPPED
+        elif job.documents.status is not OutcomeStatus.OK:
+            complete = fetch_documents(
+                job, handle, source_settings.fetch.documents, settings.documents, client, save, log
+            )
+    except LeaseLost:
+        raise
+    except FetchAborted as e:
+        _fail_terminal(job, deps, lease, str(e), FailureKind.RECONNECT, FailureCause.AUTHORIZATION)
+        return
+    except Exception as e:  # noqa: BLE001 - a bug or an outage; do not retry the EHR
+        log_failure(log, "fetch failed", e)
+        _fail_terminal(
+            job, deps, lease, "The download failed. Please connect again.", FailureKind.RECONNECT, FailureCause.JHE
+        )
+        return
+    if not complete:
+        # All or nothing: part of a record delivered as if it were the whole would mislead.
+        _fail_terminal(job, deps, lease, AUTHORIZATION_ENDED, FailureKind.RECONNECT, FailureCause.AUTHORIZATION)
+        return
+    # The token stays (encrypted) until the job finishes: if the working directory is lost before
+    # delivery, a live token means a refetch instead of asking the patient to sign in again.
+    job.status = JobStatus.FETCHED
+    deps.jobs.save(job, lease)
+    log.info("fetched %d resources in %d requests", sum(o.count for o in job.outcomes), client.requests)
+
+
+class _Progress:
+    """A destination's report of an upload in flight, recorded on the delivery so a dead
+    process's upload is aborted by the next run."""
+
+    def __init__(self, job: Job, delivery: Delivery, deps: Deps, lease: Lease) -> None:
+        self.job, self.delivery, self.deps, self.lease = job, delivery, deps, lease
+
+    def started(self, upload: PendingUpload) -> None:
+        self.delivery.pending_uploads.append(upload)
+        self.deps.jobs.save(self.job, self.lease)
+
+    def ended(self, upload: PendingUpload) -> None:
+        self.delivery.pending_uploads = [u for u in self.delivery.pending_uploads if u != upload]
+        self.deps.jobs.save(self.job, self.lease)
+
+
+def _deliver(job: Job, handle: SpoolHandle, settings: PatientAccessSettings, deps: Deps, lease: Lease) -> None:
+    log = job_log(job, Phase.DELIVER)
+    job.status, job.failure, job.failure_kind, job.failure_cause = JobStatus.DELIVERING, None, None, None
+    deps.jobs.save(job, lease)
+    pending = [d for d in job.deliveries if not d.status.settled]
+    if not pending:
+        _settle(job, deps, lease, log)
+        return
+    if any(d.backend in KEEPS_DOCUMENTS for d in pending):
+        _verify_documents(job, handle, log)
+        deps.jobs.save(job, lease)
+    for delivery in pending:
+        lease.check()
+        # Counted before the consent check and the backend's settings, so a failure there
+        # counts towards the limit too.
+        delivery.attempts += 1
+        try:
+            job.participant = deps.consent(job)
+        except ConsentWithdrawn as e:
+            _consent_withdrawn(job, deps, lease, log, str(e))
+            return
+        except LeaseLost:
+            raise
+        except Exception as e:  # noqa: BLE001 - a check that cannot decide counts as a failed attempt
+            _attempt_failed(job, delivery, deps, lease, log, FailureCause.JHE, e)
+            continue
+        try:
+            backend = deps.backends(delivery.backend, settings)
+        except Exception as e:  # noqa: BLE001 - settings this backend cannot use
+            _attempt_failed(job, delivery, deps, lease, log, FailureCause.CONFIGURATION, e)
+            continue
+        backend.clean_up(delivery)
+        delivery.status, delivery.failure, delivery.failure_cause = DeliveryStatus.DELIVERING, None, None
+        delivery.started_at = delivery.started_at or deps.clock()
+        deps.jobs.save(job, lease)
+        try:
+            receipt = backend.deliver(job, handle, _Progress(job, delivery, deps, lease))
+        except LeaseLost:
+            raise
+        except DeliveryFailed as e:
+            _attempt_failed(job, delivery, deps, lease, log, e.cause, e)
+            continue
+        except Exception as e:  # noqa: BLE001 - the working directory still has the data; retry later
+            _attempt_failed(job, delivery, deps, lease, log, FailureCause.JHE, e)
+            continue
+        delivery.status, delivery.receipt, delivery.finished_at = DeliveryStatus.DONE, receipt, deps.clock()
+        deps.jobs.save(job, lease)
+        log.info("delivered to %s", delivery.backend.value)
+    _settle(job, deps, lease, log)
+
+
+def _verify_documents(job: Job, handle: SpoolHandle, log: JobLog) -> None:
+    """Read every stored document back before rendering: one that no longer decrypts or matches
+    its digest is recorded as skipped and left out, instead of failing the whole delivery halfway
+    through the stream (where nothing can be taken back). Costs a second read of the documents."""
+    for r in list(job.documents.stored):
+        digest, size = hashlib.sha256(), 0
+        try:
+            for chunk in handle.iter_blob(r.blob_id):
+                digest.update(chunk)
+                size += len(chunk)
+            intact = digest.hexdigest() == r.sha256 and size == r.size
+        except Exception:  # noqa: BLE001 - any failure to read it back is the same verdict
+            intact = False
+        if not intact:
+            job.documents.record(
+                r.model_copy(update={"result": DocumentResult.SKIPPED, "reason": SkipReason.SPOOL_CORRUPT})
+            )
+            log.warning("a stored document failed verification and is left out (%s)", r.source.value)
+
+
+def _attempt_failed(
+    job: Job, delivery: Delivery, deps: Deps, lease: Lease, log: JobLog, cause: FailureCause, e: Exception
+) -> None:
+    """One backend's attempt failed: the delivery retries, or ends after the last attempt. What is
+    recorded and logged is a `DeliveryFailed`'s message, which a backend builds from an
+    exception's type or a store's fixed error code and never from what a server or a record
+    said; for any other exception, its type only, since its message may quote a record."""
+    what = str(e) if isinstance(e, DeliveryFailed) else type(e).__name__
+    attempts = delivery.attempts
+    log.error("%s delivery attempt %d failed: %s (%s)", delivery.backend.value, attempts, what, cause.value)
+    delivery.failure_cause = cause
+    if attempts >= MAX_DELIVERY_ATTEMPTS:
+        delivery.status, delivery.finished_at = DeliveryStatus.FAILED, deps.clock()
+        delivery.failure = f"delivery failed after {attempts} attempts ({what})"
+    else:
+        delivery.status = DeliveryStatus.RETRYING
+        delivery.failure = f"delivery failed, will retry ({what})"
+    deps.jobs.save(job, lease)
+
+
+def _consent_withdrawn(job: Job, deps: Deps, lease: Lease, log: JobLog, message: str) -> None:
+    """Nothing more is delivered. What an earlier backend already holds stays: nothing is rolled back."""
+    now = deps.clock()
+    for d in job.deliveries:
+        if not d.status.settled:
+            d.status, d.finished_at = DeliveryStatus.FAILED, now
+            d.failure, d.failure_cause = "not delivered: consent withdrawn", FailureCause.CONSENT_WITHDRAWN
+    _fail_terminal(job, deps, lease, message, FailureKind.CONSENT_WITHDRAWN, FailureCause.CONSENT_WITHDRAWN)
+
+
+def _settle(job: Job, deps: Deps, lease: Lease, log: JobLog) -> None:
+    """The job's status follows from its deliveries: all done is done; any failed for good is
+    failed; otherwise it is retrying, and waits for the retry that is due soonest."""
+    failed = [d for d in job.deliveries if d.status is DeliveryStatus.FAILED]
+    retrying = [d for d in job.deliveries if d.status is DeliveryStatus.RETRYING]
+    if failed:
+        first = failed[0]
+        _fail_terminal(
+            job, deps, lease, COULD_NOT_DELIVER, FailureKind.CONTACT_STUDY, first.failure_cause or FailureCause.JHE
+        )
+        return
+    if not retrying:
+        job.status = JobStatus.DONE
+        log.info("done: delivered to %s", ", ".join(d.backend.value for d in job.deliveries))
+        _finish(job, deps, lease)
+        return
+    first = retrying[0]
+    wait = RETRY_WAITS[min(max(d.attempts for d in retrying), len(RETRY_WAITS)) - 1]
+    job.status, job.failure_kind, job.failure_cause = JobStatus.RETRYING, FailureKind.RETRY_LATER, first.failure_cause
+    job.failure = f"{first.backend.value}: {first.failure}"
+    job.retry_at = deps.clock() + wait
+    deps.jobs.save(job, lease)
+    log.warning("retrying %s in %d s", ", ".join(d.backend.value for d in retrying), int(wait.total_seconds()))
+
+
+def _fail_terminal(job: Job, deps: Deps, lease: Lease, reason: str, kind: FailureKind, cause: FailureCause) -> None:
+    job.status, job.failure, job.failure_kind, job.failure_cause = JobStatus.FAILED, reason, kind, cause
+    job_log(job, Phase.END).warning("failed (%s, %s)", kind.value, cause.value)
+    _finish(job, deps, lease)
+
+
+def _finish(job: Job, deps: Deps, lease: Lease) -> None:
+    """Terminal. Erased: the credentials (which crypto-shreds anything the working directory left
+    behind), the hospital's patient id, the document list (its counts stay) and the working
+    directory, once deleted. The fenced save comes first: a worker that lost the lease must not
+    delete the directory the new owner is using. A directory whose delete fails is unreferenced
+    from then on, and the sweep removes it."""
+    spool_ref, job.spool_ref = job.spool_ref, None
+    job.credentials.clear()
+    job.token_expires_at = None
+    job.retry_at = None
+    job.source = job.source.model_copy(update={"ehr_patient_id": None})
+    job.documents.erase()
+    job.finished_at = deps.clock()
+    deps.jobs.save(job, lease)
+    if spool_ref:
+        deps.spool.delete(spool_ref)

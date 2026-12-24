@@ -8,16 +8,28 @@ from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+from patient_access.core.interfaces import DeliveryFailed, DeliveryProgress, SpoolHandle
 from patient_access.core.lease import Lease, LeaseLost
 from patient_access.core.models import (
     TERMINAL_STATUSES,
     AuthAttempt,
     BlobMeta,
+    Delivery,
+    JheReceipt,
     Job,
     JobId,
+    JobStatus,
     JsonObject,
+    PendingUpload,
+    Receipt,
+    S3Receipt,
     SpoolIndex,
 )
+from patient_access.core.settings import BundleSettings, S3Settings
+from patient_access.core.vocab import BackendName, FailureCause, FailureKind
+from patient_access.destinations.layout import TemplateLayout
+from patient_access.formatters import render_bundle
+from patient_access.formatters.stream import Digest
 
 
 def utcnow() -> datetime:
@@ -56,6 +68,7 @@ class MemoryJobStore:
         self._jobs: dict[JobId, Job] = {}
         self._leases: dict[JobId, tuple[str, datetime]] = {}
         self._owners: dict[JobId, str] = {}  # the last worker to claim each job, like the row's column
+        self.crashes: dict[JobId, int] = {}
         self._lock = threading.Lock()
         self.saves = 0
 
@@ -102,6 +115,49 @@ class MemoryJobStore:
             self._leases[job_id] = (worker, self.clock() + lease)
             self._owners[job_id] = worker
             return True
+
+    def claim_next(self, worker: str, lease: timedelta, exclude: frozenset[JobId] = frozenset()) -> JobId | None:
+        with self._lock:
+            now = self.clock()
+            for job in sorted(self._jobs.values(), key=lambda j: j.created_at):
+                if job.id in exclude or not job.runnable_at(now) or self._leased_elsewhere(job.id, worker):
+                    continue
+                self._leases[job.id] = (worker, now + lease)
+                self._owners[job.id] = worker
+                return job.id
+            return None
+
+    def renew(self, job_id: JobId, worker: str, lease: timedelta) -> bool:
+        with self._lock:
+            held = self._leases.get(job_id)
+            if held is None or held[0] != worker:
+                return False
+            self._leases[job_id] = (worker, self.clock() + lease)
+            return True
+
+    def release(self, job_id: JobId, worker: str) -> None:
+        with self._lock:
+            held = self._leases.get(job_id)
+            if held is not None and held[0] == worker:
+                del self._leases[job_id]
+                self._owners.pop(job_id, None)
+
+    def record_crash(self, lease: Lease) -> int:
+        with self._lock:
+            if self._owners.get(lease.job_id) != lease.worker:
+                raise LeaseLost(lease.job_id)
+            self.crashes[lease.job_id] = self.crashes.get(lease.job_id, 0) + 1
+            return self.crashes[lease.job_id]
+
+    def fail_crashed(self, lease: Lease, failure: str) -> None:
+        with self._lock:
+            if self._owners.get(lease.job_id) != lease.worker:
+                raise LeaseLost(lease.job_id)
+            job = self._jobs[lease.job_id]
+            job.status, job.failure = JobStatus.FAILED, failure
+            job.failure_kind, job.failure_cause = FailureKind.CONTACT_STUDY, FailureCause.JHE
+            job.credentials.clear()
+            job.finished_at = self.clock()
 
     def for_patient(self, patient_id: int, data_source_id: int | None = None, limit: int = 20) -> list[Job]:
         """A patient's jobs, newest first, for one data source when given."""
@@ -215,3 +271,56 @@ class MemorySpool:
         for r in gone:
             del self.handles[r]
         return gone
+
+
+class MemoryBackend:
+    """A storage backend that keeps what it was given. As S3 it renders the bundle and stores
+    the bytes under the layout's key; as JHE it counts the resources. `fail_times` failures first,
+    each a `DeliveryFailed` with `fail_cause`."""
+
+    def __init__(
+        self,
+        name: BackendName = BackendName.S3,
+        fail_times: int = 0,
+        fail_cause: FailureCause = FailureCause.STORAGE_BACKEND,
+        s3: S3Settings | None = None,
+        bundle: BundleSettings | None = None,
+        clock: Callable[[], datetime] = utcnow,
+    ) -> None:
+        self.name = name
+        self.fail_times = fail_times
+        self.fail_cause = fail_cause
+        self.s3 = s3 or S3Settings(bucket="pulls")
+        self.bundle = bundle or BundleSettings()
+        self.clock = clock
+        self.objects: dict[str, bytes] = {}
+        self.deliveries: list[Job] = []
+        self.aborted: list[PendingUpload] = []
+        self.cleaned: int = 0
+
+    def deliver(self, job: Job, spool: SpoolHandle, progress: DeliveryProgress) -> Receipt:
+        if self.fail_times:
+            self.fail_times -= 1
+            raise DeliveryFailed(self.fail_cause, "simulated outage")
+        self.deliveries.append(job.model_copy(deep=True))
+        if self.name is BackendName.JHE:
+            index = spool.index()
+            return JheReceipt(
+                fhir_source_id=job.participant.fhir_source_id,
+                created=sum(index.types.values()),
+                updated=0,
+                unchanged=0,
+                rejected=0,
+            )
+        key = TemplateLayout(self.s3.layout).render(job)
+        upload = PendingUpload(bucket=self.s3.bucket, key=key, upload_id=f"upload-{len(self.objects)}")
+        progress.started(upload)
+        digest = Digest(render_bundle(job, spool, self.bundle, self.clock()))
+        self.objects[key] = b"".join(digest)
+        progress.ended(upload)
+        return S3Receipt(bucket=self.s3.bucket, key=key, etag="etag", bytes=digest.size, sha256=digest.sha256, parts=1)
+
+    def clean_up(self, delivery: Delivery) -> None:
+        self.cleaned += 1
+        self.aborted += delivery.pending_uploads
+        delivery.pending_uploads = []

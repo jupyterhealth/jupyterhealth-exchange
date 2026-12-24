@@ -10,6 +10,7 @@ from patient_access.core.models import (
     AuthAttempt,
     Brand,
     Credentials,
+    Delivery,
     Endpoint,
     Facility,
     Job,
@@ -19,9 +20,10 @@ from patient_access.core.models import (
     TokenResponse,
 )
 from patient_access.core.puller import plan_outcomes
+from patient_access.core.settings import PatientAccessSettings, S3Settings
 from patient_access.core.source_settings import SourceSettings
 from patient_access.core.vendors import VENDORS, VendorKey
-from patient_access.core.vocab import ScopeVersion
+from patient_access.core.vocab import BackendName, ScopeVersion
 
 ISS = "https://ehr.example.org/fhir/r4"
 NOW = datetime(2026, 11, 4, 12, 0, tzinfo=UTC)
@@ -99,9 +101,18 @@ def job(job_id: str = "job-1", **overrides: object) -> Job:
         "credentials": Credentials(ehr_access_token=t.access_token),
         "token_expires_at": t.expires_at,
         "outcomes": plan_outcomes(source_settings(), a.scopes, t.scopes_granted),
+        "deliveries": [Delivery(backend=BackendName.S3)],
         "created_at": NOW,
     } | overrides
     return Job.model_validate(values)
+
+
+def s3_settings(**s3: object) -> S3Settings:
+    return S3Settings.model_validate({"bucket": "pulls"} | s3)
+
+
+def settings(backends: tuple[BackendName, ...] = (BackendName.S3,), **s3: object) -> PatientAccessSettings:
+    return PatientAccessSettings(backends=backends, s3=s3_settings(**s3))
 
 
 def bundle_of(**resource: object) -> dict[str, object]:

@@ -16,10 +16,10 @@ from patient_access.core.flow import (
     exchange_code,
     start_upstream_auth,
 )
-from patient_access.core.models import OutcomeStatus
+from patient_access.core.models import DeliveryStatus, OutcomeStatus
 from patient_access.core.smart import clear_discovery_cache
 from patient_access.core.source_settings import ScopeVersion
-from patient_access.core.vocab import AuthMethodName
+from patient_access.core.vocab import AuthMethodName, BackendName
 from patient_access.dispatch.inline import InlineDispatcher
 from patient_access.testing.memory import MemoryAttemptStore, MemoryJobStore
 
@@ -193,6 +193,7 @@ def test_create_job_plans_outcomes_and_dispatches(discovery):
         token,
         participant(),
         settings=source_settings(),
+        backends=(BackendName.JHE, BackendName.S3),
         jobs=jobs,
         dispatcher=InlineDispatcher(dispatched.append),
         clock=clock,
@@ -203,6 +204,8 @@ def test_create_job_plans_outcomes_and_dispatches(discovery):
     assert stored.source.ehr_patient_id == "p1" and stored.source.facility_name == "Example Clinic"
     assert stored.source.auth_method is AuthMethodName.PUBLIC
     assert stored.participant == participant()
+    assert stored.backends == (BackendName.JHE, BackendName.S3)
+    assert all(d.status is DeliveryStatus.PENDING and d.attempts == 0 for d in stored.deliveries)
     statuses = {o.label: o.status for o in stored.outcomes}
     assert statuses["Labs"] is OutcomeStatus.PENDING and statuses["Conditions"] is OutcomeStatus.NOT_REQUESTED
 
