@@ -2,6 +2,7 @@
 backend, consent, failure kinds and causes, the lease fence, and what a terminal job leaves behind."""
 
 import base64
+import dataclasses
 import json
 from datetime import timedelta
 
@@ -293,6 +294,35 @@ def test_a_consent_check_that_raises_anything_else_counts_as_a_failed_attempt(eh
     assert first.failure_kind is FailureKind.RETRY_LATER and first.failure_cause is FailureCause.JHE
     w.wait_out_the_retry()
     assert w.run().status is JobStatus.DONE
+
+
+def _run_until_it_ends(w):
+    for _ in range(MAX_DELIVERY_ATTEMPTS + 2):
+        j = w.run()
+        if j.status.terminal:
+            return j
+        w.wait_out_the_retry()
+    return j
+
+
+def test_a_consent_check_that_always_fails_ends_the_job_after_the_last_attempt(ehr):
+    def broken(job):
+        raise ConnectionError("database unreachable")
+
+    ended = _run_until_it_ends(World(consent=broken))
+    assert ended.status is JobStatus.FAILED
+    assert ended.deliveries[0].attempts == MAX_DELIVERY_ATTEMPTS
+
+
+def test_a_backend_that_cannot_be_built_ends_the_job_after_the_last_attempt(ehr):
+    def unbuildable(name, settings):
+        raise ValueError("bucket not set")
+
+    w = World()
+    w.deps = dataclasses.replace(w.deps, backends=unbuildable)
+    ended = _run_until_it_ends(w)
+    assert ended.status is JobStatus.FAILED
+    assert ended.deliveries[0].attempts == MAX_DELIVERY_ATTEMPTS
 
 
 def test_the_bundle_records_the_participant_the_consent_check_returns(ehr):

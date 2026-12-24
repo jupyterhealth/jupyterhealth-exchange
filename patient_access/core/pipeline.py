@@ -271,6 +271,9 @@ def _deliver(job: Job, handle: SpoolHandle, settings: PatientAccessSettings, dep
         deps.jobs.save(job, lease)
     for delivery in pending:
         lease.check()
+        # Counted before the consent check and the backend's settings, so a failure there
+        # counts towards the limit too.
+        delivery.attempts += 1
         try:
             job.participant = deps.consent(job)
         except ConsentWithdrawn as e:
@@ -288,7 +291,6 @@ def _deliver(job: Job, handle: SpoolHandle, settings: PatientAccessSettings, dep
             continue
         backend.clean_up(delivery)
         delivery.status, delivery.failure, delivery.failure_cause = DeliveryStatus.DELIVERING, None, None
-        delivery.attempts += 1
         delivery.started_at = delivery.started_at or deps.clock()
         deps.jobs.save(job, lease)
         try:
@@ -335,8 +337,7 @@ def _attempt_failed(
     exception's type or a store's fixed error code and never from what a server or a record
     said; for any other exception, its type only, since its message may quote a record."""
     what = str(e) if isinstance(e, DeliveryFailed) else type(e).__name__
-    attempts = delivery.attempts or 1  # a failure before the attempt was counted (consent, settings) counts
-    delivery.attempts = attempts
+    attempts = delivery.attempts
     log.error("%s delivery attempt %d failed: %s (%s)", delivery.backend.value, attempts, what, cause.value)
     delivery.failure_cause = cause
     if attempts >= MAX_DELIVERY_ATTEMPTS:
