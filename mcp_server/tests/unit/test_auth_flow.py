@@ -17,7 +17,7 @@ def settings():
         authorize_endpoint="http://jhe/o/authorize/",
         token_endpoint="http://jhe/o/token/",
         userinfo_endpoint="http://jhe/o/userinfo/",
-        mcp_resource_url="https://jhe-mcp.fly.dev",
+        mcp_resource_url="https://mcp.jhe.example.org",
         broker_key=None,
         allowed_redirects=(),
     )
@@ -118,7 +118,7 @@ async def test_before_catches_auth_required():
         authorize_endpoint="http://jhe/o/authorize/",
         token_endpoint="http://jhe/o/token/",
         userinfo_endpoint="http://jhe/o/userinfo/",
-        mcp_resource_url="https://jhe-mcp.fly.dev",
+        mcp_resource_url="https://mcp.jhe.example.org",
         broker_key=None,
         allowed_redirects=(),
     )

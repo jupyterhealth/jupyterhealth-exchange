@@ -2,8 +2,6 @@
 
 The JHE MCP Server (`jhe_mcp`) exposes JupyterHealth Exchange (JHE) data to LLM clients via the [Model Context Protocol (MCP)](https://modelcontextprotocol.io/). It acts as an **OAuth broker**: it presents an OAuth 2.0 Authorization Server interface to MCP clients while delegating the actual authentication to JHE (powered by django-oauth-toolkit + OIDC). The user logs in at the JHE instance; the MCP server forwards the resulting JHE-issued tokens and proxies data requests on the user's behalf. Because JHE enforces per-user RBAC, each user sees only the studies, patients, and observations they are authorized to access — the MCP server inherits those boundaries automatically.
 
-The server is deployed at **`https://jhe-mcp.fly.dev`** (Fly app `jhe-mcp`).
-
 > 📖 **Full documentation lives on the JupyterHealth docs site:**
 > **<https://jupyterhealth.github.io/software-documentation/jhe/mcp-server>**
 >
@@ -37,7 +35,7 @@ The MCP server is **stateless** — it stores no tokens. The client holds and re
 
 > **Two distinct OAuth identities — don't conflate them:**
 >
-> - **MCP server ↔ JHE:** the MCP server is a **confidential** OAuth client of JHE, holding `JHE_CLIENT_ID` + `JHE_CLIENT_SECRET`. These live **only in the server deployment** (Fly secrets) and are never seen by end users.
+> - **MCP server ↔ JHE:** the MCP server is a **confidential** OAuth client of JHE, holding `JHE_CLIENT_ID` + `JHE_CLIENT_SECRET`. These live **only in the server deployment** (the hosting platform's secret store) and are never seen by end users.
 > - **LLM client ↔ MCP server:** the LLM client (e.g. via `mcp-remote`) authenticates to the broker as a **public** client — a `client_id` only, **no secret**. The end user's actual identity is established by logging in at JHE with their own credentials.
 
 See [Architecture in the docs](https://jupyterhealth.github.io/software-documentation/jhe/mcp-server#architecture) for the full request/redirect flow.
@@ -109,7 +107,7 @@ The broker is intentionally **stateless** (no database), which shapes a few deli
 
 ### Operational follow-ups (not yet implemented)
 
-- **Rate-limit `/register`, `/authorize`, `/token`** — deferred to the production cutover; the current deployment is dev-only. This must be enforced at a real **edge** (e.g. Cloudflare/WAF rate rules) or via a **distributed, shared-state** limiter, not in-process: with `min_machines_running = 0` and potentially multiple machines, in-app counters reset on cold-start and don't bound request volume across instances, so an in-process limiter can't provide the guarantee. (Fly `concurrency` limits cap *concurrent* requests per machine, not request *rate* — a blunt stopgap at best.)
+- **Rate-limit `/register`, `/authorize`, `/token`** — deferred to the production cutover; the current deployment is dev-only. This must be enforced at a real **edge** (e.g. Cloudflare/WAF rate rules) or via a **distributed, shared-state** limiter, not in-process: when instances scale to zero or run as several replicas, in-app counters reset on cold-start and don't bound request volume across instances, so an in-process limiter can't provide the guarantee. (Per-instance concurrency limits, which some platforms offer, cap *concurrent* requests, not request *rate* — a blunt stopgap at best.)
 - **Per-client revocation** would require introducing a small persistent client store (trades away statelessness).
 
 > **Reproducible images are already in place** (this was previously listed here as a follow-up): the `Dockerfile` installs exactly from the committed `uv.lock` via `uv sync --frozen` — no `pyproject.toml` range resolution at build time — on a digest-pinned base image with a pinned `uv` binary, multi-stage, non-root, with the package manager stripped from the runtime layer.
@@ -123,4 +121,4 @@ The full guide is on the JupyterHealth docs site: **<https://jupyterhealth.githu
 - [Registering the OAuth client in JHE](https://jupyterhealth.github.io/software-documentation/jhe/mcp-server#registering-the-oauth-client-in-jhe) — self-service and Django-admin paths, field values, and reproducible JHE-side seeding
 - [Configuration reference](https://jupyterhealth.github.io/software-documentation/jhe/mcp-server#configuration) — all environment variables
 - [Connecting an LLM client](https://jupyterhealth.github.io/software-documentation/jhe/mcp-server#connecting-an-llm-client) — Claude Code/Desktop, Gemini CLI, ChatGPT, and the `mcp-remote` fallback
-- [Deploying](https://jupyterhealth.github.io/software-documentation/jhe/mcp-server#deploying) — container deployment on any platform, plus the Fly.io reference deployment
+- [Deploying](https://jupyterhealth.github.io/software-documentation/jhe/mcp-server#deploying) — container deployment on any platform

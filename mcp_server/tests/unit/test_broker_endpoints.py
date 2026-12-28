@@ -13,14 +13,14 @@ from jhe_mcp.config import Settings
 
 def _settings() -> Settings:
     return Settings(
-        jhe_base_url="https://jhe.fly.dev",
+        jhe_base_url="https://jhe.example.org",
         jhe_client_id="mcp-client",
         jhe_client_secret="mcp-secret",
         redirect_uri="unused",
-        authorize_endpoint="https://jhe.fly.dev/o/authorize/",
-        token_endpoint="https://jhe.fly.dev/o/token/",
-        userinfo_endpoint="https://jhe.fly.dev/o/userinfo/",
-        mcp_resource_url="https://jhe-mcp.fly.dev",
+        authorize_endpoint="https://jhe.example.org/o/authorize/",
+        token_endpoint="https://jhe.example.org/o/token/",
+        userinfo_endpoint="https://jhe.example.org/o/userinfo/",
+        mcp_resource_url="https://mcp.jhe.example.org",
         broker_key="unit-test-key",
         allowed_redirects=(),
     )
@@ -36,18 +36,18 @@ def test_protected_resource_metadata():
     r = _client().get("/.well-known/oauth-protected-resource")
     assert r.status_code == 200
     body = r.json()
-    assert body["resource"] == "https://jhe-mcp.fly.dev"
-    assert body["authorization_servers"] == ["https://jhe-mcp.fly.dev"]
+    assert body["resource"] == "https://mcp.jhe.example.org"
+    assert body["authorization_servers"] == ["https://mcp.jhe.example.org"]
 
 
 def test_authorization_server_metadata():
     r = _client().get("/.well-known/oauth-authorization-server")
     assert r.status_code == 200
     body = r.json()
-    assert body["authorization_endpoint"] == "https://jhe-mcp.fly.dev/authorize"
-    assert body["token_endpoint"] == "https://jhe-mcp.fly.dev/token"
+    assert body["authorization_endpoint"] == "https://mcp.jhe.example.org/authorize"
+    assert body["token_endpoint"] == "https://mcp.jhe.example.org/token"
     assert body["code_challenge_methods_supported"] == ["S256"]
-    assert body["registration_endpoint"] == "https://jhe-mcp.fly.dev/register"
+    assert body["registration_endpoint"] == "https://mcp.jhe.example.org/register"
 
 
 def test_authorize_rejects_non_loopback_redirect():
@@ -93,16 +93,16 @@ def test_authorize_redirects_to_jhe_with_our_client():
     assert r.status_code == 302
     loc = urllib.parse.urlparse(r.headers["location"])
     q = urllib.parse.parse_qs(loc.query)
-    assert loc.netloc == "jhe.fly.dev"
+    assert loc.netloc == "jhe.example.org"
     assert q["client_id"] == ["mcp-client"]
-    assert q["redirect_uri"] == ["https://jhe-mcp.fly.dev/oauth/callback"]
+    assert q["redirect_uri"] == ["https://mcp.jhe.example.org/oauth/callback"]
     assert q["code_challenge_method"] == ["S256"]
     assert q["state"][0] != "llm-state-123"
 
 
 @respx.mock
 def test_callback_exchanges_and_redirects_back():
-    respx.post("https://jhe.fly.dev/o/token/").mock(
+    respx.post("https://jhe.example.org/o/token/").mock(
         return_value=httpx.Response(200, json={"access_token": "JHE-TOK", "token_type": "Bearer"})
     )
     s = _settings()
@@ -263,7 +263,7 @@ def test_token_rejects_redirect_uri_mismatch():
 
 @respx.mock
 def test_callback_returns_502_on_upstream_error():
-    respx.post("https://jhe.fly.dev/o/token/").mock(return_value=httpx.Response(400, text="bad"))
+    respx.post("https://jhe.example.org/o/token/").mock(return_value=httpx.Response(400, text="bad"))
     s = _settings()
     state = broker_state.encode(
         s.broker_key,
@@ -290,7 +290,7 @@ def _wrapped_refresh(client_id: str, jhe_refresh: str = "JHE-RT") -> str:
 
 @respx.mock
 def test_token_refresh_proxies_to_jhe():
-    route = respx.post("https://jhe.fly.dev/o/token/").mock(
+    route = respx.post("https://jhe.example.org/o/token/").mock(
         return_value=httpx.Response(200, json={"access_token": "NEW-TOK", "token_type": "Bearer"})
     )
     r = _client().post(
@@ -340,7 +340,7 @@ def test_token_rejects_expired_code(monkeypatch):
 
 @respx.mock
 def test_token_refresh_normalizes_upstream_error():
-    respx.post("https://jhe.fly.dev/o/token/").mock(
+    respx.post("https://jhe.example.org/o/token/").mock(
         return_value=httpx.Response(400, json={"error": "invalid_grant", "secret_detail": "LEAK"})
     )
     r = _client().post(
@@ -389,7 +389,7 @@ def test_authorize_accepts_registered_https_redirect():
         },
     )
     assert r.status_code == 302
-    assert "jhe.fly.dev/o/authorize/" in r.headers["location"]
+    assert "jhe.example.org/o/authorize/" in r.headers["location"]
 
 
 def test_authorize_rejects_redirect_not_in_registration():
@@ -432,14 +432,14 @@ def test_authorize_non_client_token_falls_back_to_loopback():
 
 @respx.mock
 def test_mcp_transport_accepts_production_host(monkeypatch):
-    monkeypatch.setenv("JHE_BASE_URL", "https://jhe.fly.dev")
+    monkeypatch.setenv("JHE_BASE_URL", "https://jhe.example.org")
     monkeypatch.setenv("JHE_CLIENT_ID", "mcp-client")
-    monkeypatch.setenv("MCP_RESOURCE_URL", "https://jhe-mcp.fly.dev")
+    monkeypatch.setenv("MCP_RESOURCE_URL", "https://mcp.jhe.example.org")
     monkeypatch.setenv("MCP_BROKER_KEY", "unit-test-key-padded-to-32-chars!")
-    respx.get("https://jhe.fly.dev/o/userinfo/").mock(return_value=httpx.Response(200, json={"sub": "user-1"}))
+    respx.get("https://jhe.example.org/o/userinfo/").mock(return_value=httpx.Response(200, json={"sub": "user-1"}))
     # The resource-server TokenVerifier also probes JHE introspection for the
     # audience check; 403 = introspection unavailable -> userinfo-only fallback.
-    respx.post("https://jhe.fly.dev/o/introspect/").mock(return_value=httpx.Response(403))
+    respx.post("https://jhe.example.org/o/introspect/").mock(return_value=httpx.Response(403))
     from jhe_mcp.config import Settings
     from jhe_mcp.server_http import build_app
 
@@ -448,7 +448,7 @@ def test_mcp_transport_accepts_production_host(monkeypatch):
         r = client.post(
             "/mcp",
             headers={
-                "host": "jhe-mcp.fly.dev",
+                "host": "mcp.jhe.example.org",
                 "Authorization": "Bearer good-token",
                 "Content-Type": "application/json",
                 "Accept": "application/json, text/event-stream",
@@ -469,9 +469,9 @@ def test_mcp_transport_accepts_production_host(monkeypatch):
 
 
 def test_build_app_serves_metadata_and_401_header(monkeypatch):
-    monkeypatch.setenv("JHE_BASE_URL", "https://jhe.fly.dev")
+    monkeypatch.setenv("JHE_BASE_URL", "https://jhe.example.org")
     monkeypatch.setenv("JHE_CLIENT_ID", "mcp-client")
-    monkeypatch.setenv("MCP_RESOURCE_URL", "https://jhe-mcp.fly.dev")
+    monkeypatch.setenv("MCP_RESOURCE_URL", "https://mcp.jhe.example.org")
     monkeypatch.setenv("MCP_BROKER_KEY", "unit-test-key-padded-to-32-chars!")
     from jhe_mcp.config import Settings
     from jhe_mcp.server_http import build_app
@@ -651,7 +651,7 @@ def test_token_authorization_code_wraps_refresh_token():
 
 @respx.mock
 def test_token_refresh_matching_client_succeeds_and_rewraps():
-    respx.post("https://jhe.fly.dev/o/token/").mock(
+    respx.post("https://jhe.example.org/o/token/").mock(
         return_value=httpx.Response(
             200, json={"access_token": "NEW-TOK", "refresh_token": "NEW-JHE-RT", "token_type": "Bearer"}
         )

@@ -32,21 +32,21 @@ def test_settings_overrides(monkeypatch):
 
 
 def test_broker_fields_from_env(monkeypatch):
-    monkeypatch.setenv("JHE_BASE_URL", "https://jhe.fly.dev")
+    monkeypatch.setenv("JHE_BASE_URL", "https://jhe.example.org")
     monkeypatch.setenv("JHE_CLIENT_ID", "abc")
-    monkeypatch.setenv("MCP_RESOURCE_URL", "https://jhe-mcp.fly.dev/")
+    monkeypatch.setenv("MCP_RESOURCE_URL", "https://mcp.jhe.example.org/")
     monkeypatch.setenv("MCP_BROKER_KEY", "a" * 32)
     monkeypatch.setenv("MCP_ALLOWED_REDIRECTS", "https://a.test/cb, https://b.test/cb")
     from jhe_mcp.config import Settings
 
     s = Settings.from_env()
-    assert s.mcp_resource_url == "https://jhe-mcp.fly.dev"  # trailing slash stripped
+    assert s.mcp_resource_url == "https://mcp.jhe.example.org"  # trailing slash stripped
     assert s.broker_key == "a" * 32
     assert s.allowed_redirects == ("https://a.test/cb", "https://b.test/cb")
 
 
 def test_broker_key_optional(monkeypatch):
-    monkeypatch.setenv("JHE_BASE_URL", "https://jhe.fly.dev")
+    monkeypatch.setenv("JHE_BASE_URL", "https://jhe.example.org")
     monkeypatch.setenv("JHE_CLIENT_ID", "abc")
     monkeypatch.delenv("MCP_BROKER_KEY", raising=False)
     from jhe_mcp.config import Settings
@@ -55,7 +55,7 @@ def test_broker_key_optional(monkeypatch):
 
 
 def test_broker_key_short_raises(monkeypatch):
-    monkeypatch.setenv("JHE_BASE_URL", "https://jhe.fly.dev")
+    monkeypatch.setenv("JHE_BASE_URL", "https://jhe.example.org")
     monkeypatch.setenv("JHE_CLIENT_ID", "abc")
     monkeypatch.setenv("MCP_BROKER_KEY", "short")
     with pytest.raises(RuntimeError, match="MCP_BROKER_KEY must be at least 32 characters"):
@@ -63,7 +63,7 @@ def test_broker_key_short_raises(monkeypatch):
 
 
 def test_broker_key_minimum_length_accepted(monkeypatch):
-    monkeypatch.setenv("JHE_BASE_URL", "https://jhe.fly.dev")
+    monkeypatch.setenv("JHE_BASE_URL", "https://jhe.example.org")
     monkeypatch.setenv("JHE_CLIENT_ID", "abc")
     monkeypatch.setenv("MCP_BROKER_KEY", "x" * 32)
     s = Settings.from_env()

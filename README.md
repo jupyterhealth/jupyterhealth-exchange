@@ -85,6 +85,9 @@ This stack is for development only. The production image and `fly.toml` are unch
 
 ## Getting Started (without Docker)
 
+> [!TIP]
+> **Deploying:** JHE runs on any platform that can run its container image and a Postgres database. The maintainers run their dev instance on AWS with [jupyterhealth-exchange-aws](https://github.com/the-commons-project/jupyterhealth-exchange-aws). That repo's [runtime requirements](https://github.com/the-commons-project/jupyterhealth-exchange-aws/blob/main/docs/jhe-runtime-requirements.md) list what JHE needs from any platform.
+
 1. Set up your Python environment and install dependencies with [uv](https://docs.astral.sh/uv/): `uv sync` - this project uses Django **version 5.2**
     - `uv sync` installs the exact versions from `uv.lock` into `.venv` (dev dependencies included by default; use `uv sync --no-dev` for a production-only install)
 

@@ -3,7 +3,7 @@ pytest configuration for live-deployment smoke tests.
 
 This conftest is intentionally free of any Django / DRF imports so the smoke
 suite can run in a minimal ``pip install pytest requests`` environment against a
-deployed JHE instance (see ``fly_dev.yml`` and ``smoke_test.yml``).
+deployed JHE instance (see ``.github/workflows/smoke_test.yml``).
 """
 
 import pytest
@@ -15,7 +15,7 @@ def pytest_addoption(parser):
         "--smoke-url",
         action="store",
         default=None,
-        help="Base URL of a running JHE instance for smoke tests, e.g. https://jhe.fly.dev",
+        help="Base URL of a running JHE instance for smoke tests, e.g. https://jhe.example.org",
     )
 
 

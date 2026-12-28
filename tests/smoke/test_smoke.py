@@ -5,7 +5,7 @@ These tests make real HTTP requests to a running JHE instance and verify that
 critical endpoints respond correctly.  They are *not* run during the normal
 ``pytest tests/backend/`` invocation — you must supply a URL explicitly::
 
-    pytest tests/smoke/test_smoke.py --smoke-url=https://jhe.fly.dev -m smoke -v
+    pytest tests/smoke/test_smoke.py --smoke-url=https://jhe.example.org -m smoke -v
 
 See ``doc/TESTING.md`` for full instructions.
 """
@@ -21,7 +21,7 @@ from urllib3.util.retry import Retry
 # Helpers
 # ---------------------------------------------------------------------------
 
-#: Generous timeouts — Fly machines may cold-start on the first request.
+#: Generous timeouts — an instance that scales to zero may cold-start on the first request.
 REQUEST_TIMEOUT = 30  # seconds
 
 #: Retry strategy for transient failures (502/503 during cold start).

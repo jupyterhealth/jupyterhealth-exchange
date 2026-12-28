@@ -36,7 +36,7 @@ class Settings:
         if not client_id:
             raise RuntimeError("JHE_CLIENT_ID is required")
         base = base.rstrip("/")
-        mcp_resource_url = os.environ.get("MCP_RESOURCE_URL", "https://jhe-mcp.fly.dev").rstrip("/")
+        mcp_resource_url = os.environ.get("MCP_RESOURCE_URL", "http://localhost:8401").rstrip("/")
         raw_redirects = os.environ.get("MCP_ALLOWED_REDIRECTS", "")
         allowed_redirects = tuple(r.strip() for r in raw_redirects.split(",") if r.strip())
         broker_key = os.environ.get("MCP_BROKER_KEY")

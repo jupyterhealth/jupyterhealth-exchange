@@ -6,7 +6,8 @@ Simulation logic is ported from JP's student's generator
 (github.com/dicristea/oura-clinical-workbench, demo_data/omh_ieee_generator):
 risk-score-correlated sleep, activity, and nightly vitals.
 
-Run on fly:  python manage.py shell -c "exec(open('/tmp/load_wearables.py').read())"
+Run on a deployed instance (after copying this file to /tmp in the container):
+             python manage.py shell -c "exec(open('/tmp/load_wearables.py').read())"
 Run locally: python manage.py shell < scripts/load_wearables.py
 """
 
