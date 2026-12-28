@@ -1,49 +1,43 @@
 name: Smoke Tests
 
+# Platform-neutral smoke tests against any running JHE instance. This repo does
+# not run them against a particular deployment: whoever operates an instance
+# calls this workflow (workflow_call, e.g. from their deploy repo) or runs it
+# by hand (workflow_dispatch) with that instance's URL.
 on:
-  # Reusable entry point: called by other workflows (e.g. fly_dev.yml
-  # post-deploy) so there is a single smoke-test definition.
   workflow_call:
     inputs:
       smoke_url:
-        description: "Base URL of the JHE instance to test (e.g. https://jhe.fly.dev)"
-        required: false
-        default: "https://jhe.fly.dev"
+        description: "Base URL of the JHE instance to test (e.g. https://jhe.example.org)"
+        required: true
         type: string
       python_version:
         description: "Python version to use"
         required: false
         default: "3.11"
         type: string
-  # Manual entry point for ad-hoc URLs.
   workflow_dispatch:
     inputs:
       smoke_url:
-        description: "Base URL of the JHE instance to test (e.g. https://jhe.fly.dev)"
-        required: false
-        default: "https://jhe.fly.dev"
+        description: "Base URL of the JHE instance to test (e.g. https://jhe.example.org)"
+        required: true
         type: string
       python_version:
         description: "Python version to use"
         required: false
         default: "3.11"
         type: string
-  # Continuously verify the live jhe.fly.dev instance so regressions surface
-  # without waiting for a deploy. Scheduled runs pass no inputs, so the job
-  # falls back to the jhe.fly.dev / 3.11 defaults below.
-  schedule:
-    - cron: "0 6 * * *"
 
 permissions:
   contents: read
 
 env:
-  SMOKE_URL: ${{ inputs.smoke_url || 'https://jhe.fly.dev' }}
+  SMOKE_URL: ${{ inputs.smoke_url }}
   PYTHON_VERSION: ${{ inputs.python_version || '3.11' }}
 
 jobs:
   smoke-test:
-    name: "Smoke → ${{ inputs.smoke_url || 'https://jhe.fly.dev' }}"
+    name: "Smoke → ${{ inputs.smoke_url }}"
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

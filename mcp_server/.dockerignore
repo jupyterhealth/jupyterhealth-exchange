@@ -6,4 +6,3 @@
 *.egg-info/
 tests/
 .env
-fly.toml

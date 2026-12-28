@@ -18,7 +18,7 @@ def test_seeds_broker_app_with_skip_authorization_when_env_set(monkeypatch):
     assert app.client_type == "confidential"
     assert app.authorization_grant_type == "authorization-code"
     assert app.skip_authorization is True
-    assert app.redirect_uris == "https://jhe-mcp.fly.dev/oauth/callback"
+    assert app.redirect_uris == "http://localhost:8401/oauth/callback"
 
 
 @pytest.mark.django_db

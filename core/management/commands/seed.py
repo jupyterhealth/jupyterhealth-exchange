@@ -402,8 +402,8 @@ class Command(BaseCommand):
                 # NOTE: this app's redirect_uris is the JHE OAuth callback (the default
                 # /auth/callback, used by the invitation -> /o/token exchange), NOT the
                 # Epic callback. The Epic callback URLs
-                # (http://localhost:8000/clients/ehr-patient-portal/callback and the
-                # jhe.fly.dev equivalent) are registered separately on the Epic app at
+                # (http://localhost:8000/clients/ehr-patient-portal/callback and the same
+                # path on each deployed instance) are registered separately on the Epic app at
                 # fhir.epic.com -- they must be updated there in step with this path.
                 "name": "EHR Patient Portal",
                 "invitation_url": "http://localhost:8000/clients/ehr-patient-portal/?code=CODE",
@@ -458,8 +458,8 @@ class Command(BaseCommand):
             # Non-production client id of the Epic app "JupyterHealth Exchange - USCDI v3"
             # (appId 55446). (Same Epic sandbox app/client id used in the Phase 1 POC.)
             # NOTE: this app's registered redirect URIs at fhir.epic.com must include
-            # http://localhost:8000/clients/ehr-patient-portal/callback (plus the
-            # jhe.fly.dev equivalent) to match the invitation_url above -- update it there
+            # http://localhost:8000/clients/ehr-patient-portal/callback (plus the same path
+            # on each deployed instance) to match the invitation_url above -- update it there
             # if it still only has the old :8001 callback registered.
             epic_vendor.ehr_client_id = "77849e74-8e2a-4c2f-826c-bdbef6da3357"
             epic_vendor.supported_scopes = " ".join(EhrVendor.SUPPORTED_SCOPES)
@@ -865,7 +865,7 @@ class Command(BaseCommand):
         if not (client_id and client_secret):
             self._skip("MCP_OAUTH_CLIENT_ID/SECRET not set")
             return
-        redirect_uri = os.environ.get("MCP_OAUTH_REDIRECT_URI", "https://jhe-mcp.fly.dev/oauth/callback")
+        redirect_uri = os.environ.get("MCP_OAUTH_REDIRECT_URI", "http://localhost:8401/oauth/callback")
         # django-oauth-toolkit hashes the plaintext on save (hash_client_secret
         # defaults to True); the broker authenticates by sending the matching
         # plaintext from its own env. Set it explicitly to mirror

@@ -23,7 +23,7 @@ http:
                             "resourceType": "Observation",
                             "identifier": [
                                 {
-                                    "system": "https://jhe.fly.dev/Observation/",
+                                    "system": "https://jhe.example.org/Observation/",
                                     "value": "A1234Z7"
                                 }
                             ],
