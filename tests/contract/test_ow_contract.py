@@ -14,7 +14,7 @@ import os
 from datetime import UTC, datetime
 
 import requests
-from omh_shim import convert
+from omh_shim import SCHEMA_IDS, convert
 
 OW_URL = os.environ["OW_URL"].rstrip("/")
 OW_USER_ID = os.environ["OW_USER_ID"]
@@ -56,11 +56,10 @@ def test_omh_shim_converts_ow_heart_rate():
     for sample in samples:
         omh = convert(source="ow_normalized", data_type="heart_rate", sample=sample)
         # Header schema_id is an object {namespace, name, version}.
-        assert omh["header"]["schema_id"] == {
-            "namespace": "omh",
-            "name": "heart-rate",
-            "version": "2.0",
-        }
+        # Whichever heart-rate version the installed omh-shim emits (2.0 on 2.x, 3.0 on 3.x).
+        namespace, name, version = SCHEMA_IDS["heart_rate"].split(":")
+        assert (namespace, name) == ("omh", "heart-rate")
+        assert omh["header"]["schema_id"] == {"namespace": namespace, "name": name, "version": version}
         heart_rate = omh["body"]["heart_rate"]
         assert heart_rate["unit"] == "beats/min"
         assert float(heart_rate["value"]) == EXPECTED_VALUE
