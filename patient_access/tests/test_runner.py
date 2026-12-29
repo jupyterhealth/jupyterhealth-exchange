@@ -89,7 +89,7 @@ def test_run_releases_the_lease_and_counts_a_crash_when_the_job_raises():
     def explode(lease):
         raise RuntimeError("bug")
 
-    runner = JobRunner(jobs, explode, lease=timedelta(seconds=60), worker=lambda: "w")
+    runner = JobRunner(jobs, MemorySpool(), explode, lease=timedelta(seconds=60), worker=lambda: "w")
     assert runner.run(j.id)
     assert jobs.crashes[j.id] == 1
     assert jobs.claim(j.id, "other", timedelta(seconds=60))
@@ -102,7 +102,7 @@ def test_a_job_that_keeps_crashing_is_ended_as_jhes_fault_with_its_credentials_c
     def explode(lease):
         raise ValueError("the row no longer validates")
 
-    runner = JobRunner(jobs, explode, worker=lambda: "w")
+    runner = JobRunner(jobs, MemorySpool(), explode, worker=lambda: "w")
     for _ in range(MAX_CRASHES):
         runner.run(j.id)
     ended = jobs.get(j.id)
@@ -125,7 +125,7 @@ def test_one_crashing_job_never_holds_up_the_others():
             raise KeyError("blob")
         return ran(jobs, lease, JobStatus.DONE)
 
-    runner = JobRunner(jobs, run)
+    runner = JobRunner(jobs, MemorySpool(), run)
     assert runner.drain() == 2  # each once
     assert jobs.get(victim.id).status is JobStatus.DONE
     for _ in range(MAX_CRASHES - 1):
@@ -150,7 +150,7 @@ def test_the_heartbeat_renews_the_lease_while_the_job_runs():
         assert renewed.wait(timeout=5)
         return ran(jobs, lease)
 
-    runner = JobRunner(jobs, slow, lease=timedelta(seconds=0.3), worker=lambda: "w")
+    runner = JobRunner(jobs, MemorySpool(), slow, lease=timedelta(seconds=0.3), worker=lambda: "w")
     assert runner.run(j.id) and renewed.is_set()
 
 
@@ -206,13 +206,13 @@ def test_drain_runs_every_runnable_job_once():
         visited.append(lease.job_id)
         return ran(jobs, lease, JobStatus.DONE)
 
-    assert JobRunner(jobs, finish).drain() == 3 and sorted(visited) == sorted(ids)
+    assert JobRunner(jobs, MemorySpool(), finish).drain() == 3 and sorted(visited) == sorted(ids)
 
 
 def test_drain_visits_a_job_that_stays_runnable_once():
     jobs = MemoryJobStore(Clock())
     jobs.create(job())
-    runner = JobRunner(jobs, lambda lease: ran(jobs, lease))
+    runner = JobRunner(jobs, MemorySpool(), lambda lease: ran(jobs, lease))
     assert runner.drain() == 1 and jobs.crashes == {}
 
 
@@ -226,7 +226,7 @@ def test_release_all_frees_what_the_process_holds():
         finish.wait(timeout=5)
         return ran(jobs, lease)
 
-    runner = JobRunner(jobs, blocking, worker=lambda: "web")
+    runner = JobRunner(jobs, MemorySpool(), blocking, worker=lambda: "web")
     ThreadDispatcher(runner.run).dispatch(j.id)
     assert started.wait(timeout=5)
     runner.release_all()
@@ -260,7 +260,7 @@ def test_two_workers_on_one_job_at_once_run_it_exactly_once():
     results = {}
 
     def run_as(name):
-        results[name] = JobRunner(jobs, slow, lease=timedelta(seconds=60), worker=lambda: name).run(j.id)
+        results[name] = JobRunner(jobs, MemorySpool(), slow, lease=timedelta(seconds=60), worker=lambda: name).run(j.id)
 
     threads = [threading.Thread(target=run_as, args=(name,)) for name in ("a", "b")]
     for t in threads:
@@ -283,7 +283,7 @@ def test_runner_lines_carry_the_job_id_for_structured_handlers(caplog):
         raise RuntimeError("bug")
 
     with caplog.at_level(logging.INFO, logger="patient_access"):
-        JobRunner(jobs, explode, lease=timedelta(seconds=60), worker=lambda: "w").run(j.id)
+        JobRunner(jobs, MemorySpool(), explode, lease=timedelta(seconds=60), worker=lambda: "w").run(j.id)
     lines = [r for r in caplog.records if r.name.startswith("patient_access")]
     assert lines
     assert all(getattr(r, "job_id", None) == j.id for r in lines)
@@ -327,6 +327,7 @@ def test_a_job_whose_delivery_failed_is_kept_and_retried_by_the_same_worker_when
 
     runner = JobRunner(
         jobs,
+        MemorySpool(),
         retrying(jobs, clock, runs, attempts=2),
         lease=timedelta(hours=1),
         worker=lambda: "web",
@@ -345,7 +346,9 @@ def test_shutdown_during_the_wait_releases_the_lease_and_does_not_run_the_job_ag
     jobs = MemoryJobStore(clock)
     j = jobs.create(job())
     runs = []
-    runner = JobRunner(jobs, retrying(jobs, clock, runs, wait=timedelta(minutes=5)), worker=lambda: "web", clock=clock)
+    runner = JobRunner(
+        jobs, MemorySpool(), retrying(jobs, clock, runs, wait=timedelta(minutes=5)), worker=lambda: "web", clock=clock
+    )
     thread = threading.Thread(target=runner.run, args=(j.id,))
     thread.start()
     deadline = time.monotonic() + 5
@@ -375,8 +378,128 @@ def test_a_lease_lost_during_the_wait_ends_it_without_another_run():
         leases[0].cancel()  # what the heartbeat does when the row has a new owner
         return False
 
-    runner = JobRunner(jobs, run, lease=timedelta(hours=1), clock=clock, wait=wait)
+    runner = JobRunner(jobs, MemorySpool(), run, lease=timedelta(hours=1), clock=clock, wait=wait)
     assert runner.run(j.id) and len(runs) == 1
+
+
+FOLDER = "files-of-the-first-run"
+
+
+def held_with_files(during, lease=timedelta(seconds=60), gone_at_retry=False):
+    """One job whose run fetched into a folder and left a delivery to retry in five minutes,
+    kept by its runner. `during(jobs, runner, lease)` is each wake of the wait, and what it
+    returns is what the wait returns: True for a process shutting down. Returns the store, the
+    spool, the job's id and the leases of the runs. A second run is the test's failure, unless
+    `gone_at_retry`: then it finds no row to load, as the pipeline would."""
+    clock = Clock()
+    jobs, spool = MemoryJobStore(clock), MemorySpool()
+    j = jobs.create(job())
+    runs = []
+
+    def run(lease):
+        runs.append(lease)
+        assert len(runs) == 1 or gone_at_retry
+        held = jobs.get(lease.job_id)
+        held.spool_ref = spool.open(FOLDER, b"").ref
+        held.status, held.retry_at = JobStatus.RETRYING, clock() + timedelta(minutes=5)
+        jobs.save(held, lease)
+        return RunOutcome(job=held, delivery_retry_at=held.retry_at)
+
+    runner = JobRunner(
+        jobs,
+        spool,
+        run,
+        lease=lease,
+        worker=lambda: "web",
+        clock=clock,
+        wait=lambda seconds: during(jobs, runner, runs[0]),
+    )
+    assert runner.run(j.id)
+    return jobs, spool, j.id, runs
+
+
+def test_a_job_deleted_during_the_wait_has_its_folder_deleted_and_is_not_run_again(caplog):
+    """No step of the pipeline is coming to find the row gone, and the delete may have run on
+    another machine's disk: the worker that holds the files deletes them."""
+
+    def deleted(jobs, runner, lease):
+        jobs.delete(lease.job_id)  # its patient was deleted
+        lease.cancel()  # what the heartbeat does when its renewal finds no row
+        return False
+
+    with caplog.at_level("WARNING", logger="patient_access"):
+        jobs, spool, job_id, runs = held_with_files(deleted)
+    assert spool.handles == {} and len(runs) == 1
+    assert jobs.crashes == {} and "run failed" not in caplog.text
+    assert "deleted while it waited" in caplog.text
+
+
+def test_the_heartbeat_ends_the_wait_of_a_deleted_job():
+    """The same, with nothing cancelling the lease but the runner's own heartbeat."""
+    deadline = time.monotonic() + 5
+
+    def deleted(jobs, runner, lease):
+        jobs.delete(lease.job_id)
+        time.sleep(0.01)
+        return time.monotonic() > deadline  # a heartbeat that never notices: ended as a shutdown, files kept
+
+    jobs, spool, job_id, runs = held_with_files(deleted, lease=timedelta(seconds=0.15))
+    assert spool.handles == {} and len(runs) == 1 and jobs.crashes == {}
+
+
+def test_a_job_deleted_during_the_wait_and_found_out_by_the_retry_has_its_folder_deleted(caplog):
+    """Deleted in the seconds before the retry is due, the heartbeat has not looked yet: the
+    retry finds no row, before the pipeline has opened the folder."""
+
+    def deleted_unnoticed(jobs, runner, lease):
+        jobs.delete(lease.job_id)
+        jobs.clock.advance(minutes=5)  # the retry is due
+        return False
+
+    with caplog.at_level("WARNING", logger="patient_access"):
+        jobs, spool, job_id, runs = held_with_files(deleted_unnoticed, gone_at_retry=True)
+    assert spool.handles == {} and len(runs) == 2
+    assert jobs.crashes == {} and "run failed" not in caplog.text
+
+
+def test_a_lease_taken_by_another_worker_during_the_wait_leaves_the_folder():
+    """The row is still there and the other worker may be using the folder: on one machine
+    they share it."""
+
+    def taken(jobs, runner, lease):
+        jobs.clock.advance(seconds=61)  # the lease lapsed unrenewed
+        assert jobs.claim(lease.job_id, "sweep", timedelta(seconds=60))
+        lease.cancel()  # what the heartbeat does when the row has a new owner
+        return False
+
+    jobs, spool, job_id, runs = held_with_files(taken)
+    assert FOLDER in spool.handles and len(runs) == 1 and jobs.crashes == {}
+    assert not jobs.claim(job_id, "third", timedelta(seconds=60))  # the new owner still has it
+
+
+def test_shutdown_during_the_wait_leaves_the_folder_for_the_next_run():
+    """After a restart in the same container the files are still on its disk."""
+
+    def shutdown(jobs, runner, lease):
+        runner.release_all()
+        return True
+
+    jobs, spool, job_id, runs = held_with_files(shutdown)
+    assert FOLDER in spool.handles and len(runs) == 1 and jobs.crashes == {}
+    assert jobs.get(job_id).status is JobStatus.RETRYING
+    assert jobs.claim(job_id, "sweep", timedelta(seconds=60))
+
+
+def test_a_folder_that_cannot_be_deleted_does_not_turn_a_deleted_job_into_a_crash(caplog):
+    def deleted(jobs, runner, lease):
+        jobs.delete(lease.job_id)
+        lease.cancel()
+        runner.spool.delete = lambda ref: (_ for _ in ()).throw(OSError("disk"))
+        return False
+
+    with caplog.at_level("WARNING", logger="patient_access"):
+        jobs, spool, job_id, runs = held_with_files(deleted)
+    assert jobs.crashes == {} and "could not be deleted" in caplog.text and "run failed" not in caplog.text
 
 
 def test_a_run_that_is_not_waiting_on_a_delivery_is_released_at_once():
@@ -397,7 +520,7 @@ def test_a_run_that_is_not_waiting_on_a_delivery_is_released_at_once():
     def never(seconds):
         raise AssertionError("the runner waited")
 
-    assert JobRunner(jobs, run, clock=clock, wait=never).run(j.id) and runs == [1]
+    assert JobRunner(jobs, MemorySpool(), run, clock=clock, wait=never).run(j.id) and runs == [1]
     assert jobs.claim(j.id, "sweep", timedelta(seconds=60))
 
 
@@ -413,7 +536,7 @@ def test_a_sweep_runs_two_pulls_at_once():
         together.wait()  # passes only when both are running
         return ran(jobs, lease, JobStatus.DONE)
 
-    assert JobRunner(jobs, run).drain(workers=2) == 2
+    assert JobRunner(jobs, MemorySpool(), run).drain(workers=2) == 2
     assert [jobs.get(i).status for i in ids] == [JobStatus.DONE, JobStatus.DONE] and jobs.crashes == {}
 
 
@@ -432,7 +555,7 @@ def test_a_sweep_runs_no_more_pulls_at_once_than_its_pool():
             running[0] -= 1
         return ran(jobs, lease, JobStatus.DONE)
 
-    assert JobRunner(jobs, run).drain(workers=2, poll=timedelta(seconds=0.01)) == 6 and most[0] == 2
+    assert JobRunner(jobs, MemorySpool(), run).drain(workers=2, poll=timedelta(seconds=0.01)) == 6 and most[0] == 2
 
 
 def test_a_pull_that_comes_due_during_the_sweep_is_picked_up_while_the_first_still_runs():
@@ -449,7 +572,7 @@ def test_a_pull_that_comes_due_during_the_sweep_is_picked_up_while_the_first_sti
             late_ran.set()
         return ran(jobs, lease, JobStatus.DONE)
 
-    assert JobRunner(jobs, run).drain(workers=2, poll=timedelta(seconds=0.02)) == 2
+    assert JobRunner(jobs, MemorySpool(), run).drain(workers=2, poll=timedelta(seconds=0.02)) == 2
     assert overlapped == [True]
 
 
@@ -461,6 +584,7 @@ def test_each_pool_thread_runs_the_hosts_cleanup_when_its_job_ends():
     cleaned = []
     runner = JobRunner(
         jobs,
+        MemorySpool(),
         lambda lease: ran(jobs, lease, JobStatus.DONE),
         on_thread_exit=lambda: cleaned.append(threading.current_thread().name),
     )
@@ -482,7 +606,7 @@ def test_a_job_deleted_while_it_runs_stops_the_worker_without_counting_a_crash(c
         raise AssertionError("the save went through")
 
     with caplog.at_level("WARNING", logger="patient_access"):
-        assert JobRunner(jobs, run).run(j.id)
+        assert JobRunner(jobs, MemorySpool(), run).run(j.id)
     assert jobs.crashes == {} and "deleted while it ran" in caplog.text and "run failed" not in caplog.text
     with pytest.raises(JobGone):
         jobs.get(j.id)
@@ -493,7 +617,7 @@ def test_a_job_that_can_no_longer_be_loaded_is_ended_at_once_with_its_cause():
     jobs = MemoryJobStore(Clock())
     j = jobs.create(job())
     jobs.unreadable.add(j.id)
-    assert JobRunner(jobs, lambda lease: ran(jobs, lease)).run(j.id)
+    assert JobRunner(jobs, MemorySpool(), lambda lease: ran(jobs, lease)).run(j.id)
     ended = jobs.get(j.id)
     assert ended.status is JobStatus.FAILED and ended.failure_cause is FailureCause.CONFIGURATION
     assert ended.failure_kind is FailureKind.CONTACT_STUDY and "credentials" in ended.failure
@@ -508,7 +632,7 @@ def test_a_job_ended_by_the_crash_cap_keeps_nothing_an_ended_pull_does_not():
     def explode(lease):
         raise RuntimeError("bug")
 
-    runner = JobRunner(jobs, explode)
+    runner = JobRunner(jobs, MemorySpool(), explode)
     for _ in range(MAX_CRASHES):
         runner.run(j.id)
     ended = jobs.get(j.id)

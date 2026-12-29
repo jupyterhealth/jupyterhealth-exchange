@@ -10,6 +10,9 @@ install but a bucket-only one writes into JHE's own store) and `patient_access.s
 nothing about a pull already started: it delivers to the backends it recorded. So the S3 rows
 matter to every pull that delivers to S3, whatever the switch says by then, and to no other
 pull. Every key has a default except the bucket.
+
+A pull that cannot be delivered is not started: `backends_for_new_pull` refuses when no backend
+is on, or when S3 is on and its rows cannot be read, before anyone signs in at a hospital.
 """
 
 from __future__ import annotations
@@ -73,10 +76,16 @@ def enabled_backends() -> tuple[BackendName, ...]:
 
 def read_s3_settings() -> S3Settings:
     """The S3 rows as they stand now, whether or not S3 is switched on: for a delivery to S3.
-    Raises ValueError (the bucket is not set) or pydantic's ValidationError (a cross-key rule)."""
+    Raises ValueError (the bucket is not set, or a row holds a value its own check would
+    refuse) or pydantic's ValidationError (a cross-key rule)."""
     bucket = _text("s3.bucket")
     if bucket is None:
         raise ValueError(f"{PREFIX}.s3.bucket is not set")
+    encryption = _text("s3.encryption") or SseMode.S3.value
+    try:
+        _validate_encryption(encryption)
+    except ValueError as e:
+        raise ValueError(f"{PREFIX}.s3.encryption {e}") from None
     secret = _text("s3.secret_access_key")
     return S3Settings(
         bucket=bucket,
@@ -84,10 +93,40 @@ def read_s3_settings() -> S3Settings:
         region=_text("s3.region"),
         access_key_id=_text("s3.access_key_id"),
         secret_access_key=SecretStr(secret) if secret else None,
-        encryption=SseMode(_text("s3.encryption") or SseMode.S3.value),
+        encryption=SseMode(encryption),
         kms_key_id=_text("s3.kms_key_id"),
         layout=_text("s3.layout") or DEFAULT_LAYOUT,
     )
+
+
+def _s3_problem(error: ValidationError) -> str:
+    """What is wrong with the S3 rows, by setting name: a rule across keys is the rows together.
+    The rule's own text only, never a value (pydantic's full message quotes its input)."""
+    problems = (
+        (".".join(str(part) for part in e["loc"]), e["msg"].removeprefix("Value error, ")) for e in error.errors()
+    )
+    return "; ".join(
+        f"{PREFIX}.s3.{field}: {rule}" if field else f"the {PREFIX}.s3 settings cannot be used together: {rule}"
+        for field, rule in problems
+    )
+
+
+def backends_for_new_pull() -> tuple[BackendName, ...]:
+    """The backends a pull started now gets: `enabled_backends()`, once it is known that the
+    pull could be delivered as far as the settings rows say. Raises ValueError naming the
+    setting when no backend is on, or when S3 is on and its rows cannot be read: a pull
+    started then would sign in at the hospital and download the whole record before its
+    delivery failed. Reads the rows only; whether the bucket takes a write is for
+    `patient_access_check`."""
+    backends = enabled_backends()
+    if not backends:
+        raise ValueError(f"no storage backend is enabled: set {PREFIX}.jhe.enabled or {PREFIX}.s3.enabled")
+    if BackendName.S3 in backends:
+        try:
+            read_s3_settings()
+        except ValidationError as e:
+            raise ValueError(_s3_problem(e)) from None
+    return backends
 
 
 def read_patient_access_settings() -> PatientAccessSettings:

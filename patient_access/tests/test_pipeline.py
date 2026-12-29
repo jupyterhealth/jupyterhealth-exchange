@@ -589,6 +589,7 @@ def held_runner(w, **kwargs):
     """A runner over the world's pipeline whose wait moves the world's clock instead of sleeping."""
     return JobRunner(
         w.jobs,
+        w.spool,
         lambda lease: run_job(lease, w.deps),
         lease=timedelta(hours=1),
         worker=lambda: "web",
@@ -621,6 +622,45 @@ def test_a_delivery_that_keeps_failing_is_held_through_every_attempt_and_then_en
     assert failed.status is JobStatus.FAILED and failed.delivery(BackendName.S3).attempts == MAX_DELIVERY_ATTEMPTS
     assert w.clock() - started == sum(RETRY_WAITS, timedelta())  # a minute, then five
     assert [c.request.url for c in ehr.calls].count(f"{ISS}/Patient/p1") == 1  # one fetch
+
+
+def test_a_pull_deleted_while_its_worker_waits_for_the_retry_has_its_folder_deleted(ehr):
+    """The pipeline's own folder, by the name the pull recorded for it."""
+    w = World(fail={BackendName.S3: 1})
+    leases, folders = [], []
+
+    def run(lease):
+        leases.append(lease)
+        return run_job(lease, w.deps)
+
+    def wait(seconds):
+        folders.append(set(w.spool.handles))
+        w.jobs.delete(w.job.id)  # its patient was deleted
+        leases[0].cancel()  # what the heartbeat does when its renewal finds no row
+        return False
+
+    runner = JobRunner(w.jobs, w.spool, run, lease=timedelta(hours=1), clock=w.clock, wait=wait)
+    assert runner.run(w.job.id)
+    assert folders == [{w.job.id}] and w.spool.handles == {}
+    assert len(leases) == 1 and w.jobs.crashes == {} and not w.s3.objects
+
+
+def test_a_pull_deleted_just_before_its_retry_is_due_has_its_folder_deleted(ehr):
+    """The heartbeat has not looked yet, so the wait ends on time and the retry starts: it
+    finds no row before it has opened the folder, and the runner that kept the files deletes
+    them."""
+    w = World(fail={BackendName.S3: 1})
+
+    def wait(seconds):
+        w.jobs.delete(w.job.id)
+        w.clock.advance(seconds=seconds)
+        return False
+
+    runner = JobRunner(
+        w.jobs, w.spool, lambda lease: run_job(lease, w.deps), lease=timedelta(hours=1), clock=w.clock, wait=wait
+    )
+    assert runner.run(w.job.id)
+    assert w.spool.handles == {} and w.jobs.crashes == {} and not w.s3.objects
 
 
 def test_only_a_delivery_due_another_attempt_tells_the_runner_to_keep_the_job(ehr):

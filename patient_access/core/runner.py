@@ -14,6 +14,13 @@ different worker instead (this process died or shut down) finds no files there a
 while the hospital's token lives. The wait for settings that cannot be used is open-ended and is
 not held: that job is released and the sweep comes back to it.
 
+A wait that ends early (the lease was lost, or the process is shutting down) leaves the files
+where they are: after a restart in the same container the next run can still use them. Only a
+job deleted during the wait has its working directory deleted, as the pipeline does for a job
+deleted while it runs: nobody will run it again. The runner finds that out when the heartbeat
+ends the wait, or when the retry starts and there is no row to load (the pipeline has not
+opened the directory by then, so it is not the one to delete it).
+
 A run that raises out of the pipeline is a crash. Crashes are counted on the row, and a job that
 crashes `MAX_CRASHES` times is ended, so one broken job can never block the others: a sweep also
 visits each runnable job at most once.
@@ -30,10 +37,10 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor
 from concurrent.futures import wait as futures_wait
 from datetime import UTC, datetime, timedelta
 
-from .interfaces import AuthAttemptStore, JobGone, JobStore, JobUnreadable, Spool
+from .interfaces import AuthAttemptStore, JobGone, JobStore, JobUnreadable, Spool, job_gone
 from .lease import Lease, LeaseLost
 from .log import lease_log, log, log_failure
-from .models import JobId, RunOutcome
+from .models import Job, JobId, RunOutcome
 from .vocab import FailureCause
 
 DEFAULT_LEASE = timedelta(seconds=60)
@@ -128,6 +135,7 @@ class JobRunner:
     def __init__(
         self,
         jobs: JobStore,
+        spool: Spool,
         run_job: Callable[[Lease], RunOutcome],
         lease: timedelta = DEFAULT_LEASE,
         on_thread_exit: Callable[[], None] = lambda: None,
@@ -135,10 +143,13 @@ class JobRunner:
         clock: Callable[[], datetime] = utcnow,
         wait: Callable[[float], bool] | None = None,
     ) -> None:
-        """`on_thread_exit`: cleanup for a thread the runner started (Django: close the thread's
-        database connection). `clock` and `wait` are for the hold between delivery attempts:
-        `wait(seconds)` sleeps and returns True when the process is shutting down."""
+        """`spool`: where `run_job` keeps a job's files, for deleting those of a job that was
+        deleted while the runner held it between delivery attempts. `on_thread_exit`: cleanup
+        for a thread the runner started (Django: close the thread's database connection).
+        `clock` and `wait` are for that hold: `wait(seconds)` sleeps and returns True when the
+        process is shutting down."""
         self.jobs = jobs
+        self.spool = spool
         self.run_job = run_job
         self.lease = lease
         self.on_thread_exit = on_thread_exit
@@ -153,17 +164,21 @@ class JobRunner:
         log = lease_log(lease.job_id)
         with self._lock:
             self._active[lease.job_id] = lease
+        held: Job | None = None  # the job as its last run left it, while its files are kept for a retry
         try:
             with _Heartbeat(self.jobs, lease, self.lease, self.on_thread_exit):
-                while (due := self.run_job(lease).delivery_retry_at) is not None:
+                while (outcome := self.run_job(lease)).delivery_retry_at is not None:
+                    held = outcome.job
                     log.info("a delivery failed; keeping the job and its files until the retry")
-                    if not self._hold(lease, due):
-                        log.info("stopped waiting for the delivery retry; the sweep takes the job from here")
+                    if not self._hold(lease, outcome.delivery_retry_at):
+                        self._leave_hold(lease, held)
                         break
         except LeaseLost:
             log.warning("lease lost while running; another worker has the job")
         except JobGone:
             log.warning("the pull was deleted while it ran; stopped")
+            if held is not None:  # deleted during the wait, and found out by the retry
+                self._delete_files(held)
         except JobUnreadable as e:
             log.error("the job cannot be loaded (%s); ending it", e.cause.value)
             self._end(lease, str(e), e.cause)
@@ -184,6 +199,27 @@ class JobRunner:
             if lease.cancelled or self._wait(min(remaining, HOLD_CHECK.total_seconds())):
                 return False
         return not (lease.cancelled or self._shutdown.is_set())
+
+    def _leave_hold(self, lease: Lease, job: Job) -> None:
+        """A hold that ended before the retry was due. The files stay for whoever runs the job
+        next, unless the lease went because the job was deleted: then nobody will, no step of
+        the pipeline is coming to find that out, and the directory is this worker's to delete."""
+        log = lease_log(lease.job_id)
+        if not (lease.cancelled and job_gone(self.jobs, lease.job_id)):
+            log.info("stopped waiting for the delivery retry; the sweep takes the job from here")
+            return
+        log.warning("the pull was deleted while it waited for a delivery retry")
+        self._delete_files(job)
+
+    def _delete_files(self, job: Job) -> None:
+        """Delete the working directory of a deleted job this runner was keeping. Never raises:
+        a directory that stays is deleted by age, and a deleted job is not a crash."""
+        log = lease_log(job.id)
+        log.info("deleting the deleted pull's working directory")
+        try:
+            self.spool.delete(job.spool_ref or job.id)
+        except Exception as e:  # noqa: BLE001 - the cleanup deletes it by age instead
+            log_failure(log, "the working directory could not be deleted", e)
 
     def _end(self, lease: Lease, failure: str, cause: FailureCause) -> None:
         log = lease_log(lease.job_id)

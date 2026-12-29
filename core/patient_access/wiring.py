@@ -148,7 +148,7 @@ def build_module(clock: Callable[[], datetime] = utcnow) -> Module:
         clock=clock,
         url_policy=UrlPolicy(allow_http=allow_http, resolver=resolve_host),
     )
-    runner = JobRunner(jobs, lambda lease: run_job(lease, deps), on_thread_exit=close_db_connection, clock=clock)
+    runner = JobRunner(jobs, spool, lambda lease: run_job(lease, deps), on_thread_exit=close_db_connection, clock=clock)
     cleaner = SpoolCleaner(jobs, spool, on_thread_exit=close_db_connection)
 
     def run_in_web(job_id: JobId) -> bool:

@@ -44,6 +44,7 @@ from .interfaces import (
     Spool,
     SpoolHandle,
     StorageBackend,
+    job_gone,
 )
 from .lease import Lease, LeaseLost
 from .log import JobLog, Phase, job_log, log_failure
@@ -136,7 +137,7 @@ def run_job(lease: Lease, deps: Deps) -> RunOutcome:
     except LeaseLost:
         # Lost to another worker, who may be using this directory, or the row was deleted and
         # the heartbeat saw it first: only then is the directory this worker's to delete.
-        deleted = _deleted(job.id, deps)
+        deleted = job_gone(deps.jobs, job.id)
         if deleted:
             raise JobGone(job.id) from None
         raise
@@ -161,16 +162,6 @@ def _run_phases(
     lease.check()
     if job.status in (JobStatus.FETCHED, JobStatus.DELIVERING, JobStatus.RETRYING):
         _deliver(job, handle, settings, deps, lease)
-
-
-def _deleted(job_id: str, deps: Deps) -> bool:
-    try:
-        deps.jobs.get(job_id)
-    except JobGone:
-        return True
-    except Exception:  # noqa: BLE001 - not known to be deleted: the directory is left alone
-        return False
-    return False
 
 
 def _wait(job: Job, deps: Deps, lease: Lease, failure: str, cause: FailureCause) -> None:

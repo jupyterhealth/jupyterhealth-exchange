@@ -21,6 +21,7 @@ from django.utils import timezone
 
 from core.admin import PatientAccessJobAdmin
 from core.models import FhirSource, JheSetting, JheUser, Patient, PatientAccessAuthAttempt, PatientAccessJob
+from core.patient_access.settings import backends_for_new_pull
 from core.patient_access.wiring import NotConfigured, get_module, working_dir_problem
 from patient_access.core.interfaces import state_sha256
 from patient_access.core.lease import Lease
@@ -195,6 +196,28 @@ def test_the_check_command_reports_the_backends_and_needs_a_bucket_when_s3_is_on
         cache.clear()
         with pytest.raises(CommandError, match="s3.bucket is not set"):
             call_command("patient_access_check")
+
+
+def test_the_check_command_refuses_what_a_new_pull_is_refused_for(tmp_path):
+    """One rule for both: the command reports what `backends_for_new_pull` raises, in its words."""
+    cache.clear()
+    with override_settings(
+        PATIENT_ACCESS_ENABLED=True, PATIENT_ACCESS_ENCRYPTION_KEYS=[TEST_KEY], PATIENT_ACCESS_WORKING_DIR=str(tmp_path)
+    ):
+        for key, value_type, value in [
+            ("s3.enabled", "bool", True),
+            ("s3.bucket", "string", "study-ehr-pulls"),
+            ("s3.access_key_id", "string", "AKIAEXAMPLE"),  # without its secret
+        ]:
+            setting = JheSetting(key=f"patient_access.{key}", value_type=value_type)
+            setting.set_value(value_type, value)
+            setting.save()
+        cache.clear()
+        with pytest.raises(CommandError) as e:
+            call_command("patient_access_check")
+        with pytest.raises(ValueError) as refused:
+            backends_for_new_pull()
+        assert str(e.value) == f"settings: {refused.value}" and "AKIAEXAMPLE" not in str(e.value)
 
 
 def test_the_http_librarys_request_lines_stay_out_of_the_log(caplog):

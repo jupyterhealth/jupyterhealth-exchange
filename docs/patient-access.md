@@ -127,8 +127,9 @@ row is found by the state's SHA-256, so a read of the table is not enough to com
 else's sign-in. The PKCE verifier is encrypted.
 
 Deleting a patient deletes their pulls and sign-ins, including a pull that is running: its
-worker stops at its next step and deletes the pull's files. A running pull cannot be deleted on
-its own from the admin; one that has ended can.
+worker stops and deletes the pull's files, at its next step, or within about half a minute when
+it is waiting between two delivery attempts. A running pull cannot be deleted on its own from
+the admin; one that has ended can.
 
 Nothing the hospital's server wrote reaches the record or a log line: a failed row carries the
 HTTP status and fixed text. The hospital's own words are kept in the encrypted working directory

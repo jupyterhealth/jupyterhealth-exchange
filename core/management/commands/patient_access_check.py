@@ -1,10 +1,11 @@
 """For operators after changing the USCDI Patient Access settings: can the next pull be delivered?
 
-Reads the settings as a new pull would, names the backends that are on, dry-renders the key layout,
-then probes the bucket when S3 is on: it must exist, and a zero-byte marker under `_probe/` must
-be writable and deletable (the only delete the bucket policy needs to allow). Exits non-zero with
-the reason when anything fails. Everything it reports is a `configuration` cause a pull would
-otherwise hit on its first attempt.
+Reads the settings as a new pull would (`backends_for_new_pull`, so what this refuses a new pull
+is refused for too), names the backends that are on, dry-renders the key layout, then probes the
+bucket when S3 is on: it must exist, and a zero-byte marker under `_probe/` must be writable and
+deletable (the only delete the bucket policy needs to allow). Exits non-zero with the reason when
+anything fails. The bucket and the layout are the part only this command tests: a pull would
+otherwise hit them as a `configuration` cause on its first delivery.
 """
 
 from __future__ import annotations
@@ -16,8 +17,7 @@ from django.core.management.base import BaseCommand, CommandError
 from pydantic import ValidationError
 
 from core.patient_access.settings import (
-    PREFIX,
-    enabled_backends,
+    backends_for_new_pull,
     read_patient_access_settings,
     read_s3_settings,
     validate_layout,
@@ -37,12 +37,8 @@ class Command(BaseCommand):
             get_module()
         except NotConfigured as e:
             raise CommandError(str(e)) from None
-        backends = enabled_backends()
-        if not backends:
-            raise CommandError(
-                f"settings: no storage backend is enabled: set {PREFIX}.jhe.enabled or {PREFIX}.s3.enabled"
-            )
         try:
+            backends = backends_for_new_pull()
             read_patient_access_settings()
             s3 = read_s3_settings() if BackendName.S3 in backends else None
         except (ValueError, ValidationError) as e:

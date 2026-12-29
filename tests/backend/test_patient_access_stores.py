@@ -24,6 +24,7 @@ from patient_access.core.models import (
 )
 from patient_access.core.runner import JobRunner
 from patient_access.core.vocab import FailureCause, FailureKind
+from patient_access.testing.memory import MemorySpool
 from patient_access.tests.helpers import attempt, job, participant
 
 pytestmark = pytest.mark.django_db
@@ -393,7 +394,9 @@ def test_the_runner_ends_an_unreadable_pull_at_once_as_a_configuration_failure(
     and the row erased like any ended pull."""
     j = OrmJobStore(crypto).create(mid_pull(patient, device, fhir_source))
     store = OrmJobStore(rotated_out)
-    assert JobRunner(store, lambda lease: RunOutcome(job=store.get(lease.job_id)), worker=lambda: "w").run(j.id)
+    assert JobRunner(
+        store, MemorySpool(), lambda lease: RunOutcome(job=store.get(lease.job_id)), worker=lambda: "w"
+    ).run(j.id)
     row = PatientAccessJob.objects.get(id=j.id)
     assert row.status == "failed" and row.failure_cause == "configuration" and row.crashes == 0
     assert row.lease_owner is None and "PATIENT_ACCESS_ENCRYPTION_KEYS" in row.body["failure"]

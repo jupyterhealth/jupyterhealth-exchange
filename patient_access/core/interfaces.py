@@ -121,6 +121,20 @@ class JobGone(KeyError):
     a worker held it. The worker stops and deletes the job's working directory."""
 
 
+def job_gone(jobs: JobStore, job_id: JobId) -> bool:
+    """Whether the job is known to be deleted: the one case in which a worker that has lost its
+    lease may delete the job's working directory. A lease lost to another worker leaves the row
+    there, and that worker may be using the directory; a store that cannot say (it is
+    unreachable, or the row cannot be loaded) is not a deleted job either."""
+    try:
+        jobs.get(job_id)
+    except JobGone:
+        return True
+    except Exception:  # noqa: BLE001 - not known to be deleted: the directory is left alone
+        return False
+    return False
+
+
 class JobUnreadable(Exception):
     """The job is there but cannot be loaded, for a reason another run would not change (JHE:
     its credentials no longer decrypt with any configured key). The runner ends the job with

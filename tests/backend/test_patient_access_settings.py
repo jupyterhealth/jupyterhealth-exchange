@@ -7,9 +7,11 @@ from django.core.exceptions import ValidationError
 from pydantic import ValidationError as PydanticValidationError
 
 from core.models import JheSetting
+from core.patient_access import settings as pull_settings
 from core.patient_access.settings import (
     PREFIX,
     SPECS,
+    backends_for_new_pull,
     enabled_backends,
     read_patient_access_settings,
     read_s3_settings,
@@ -101,6 +103,67 @@ def test_a_rule_across_keys_is_refused_when_the_s3_rows_are_read():
     with pytest.raises(PydanticValidationError, match="both the access key id and the secret"):
         read_s3_settings()
     read_patient_access_settings()  # and only there
+
+
+# --- the backends a new pull gets ------------------------------------------------------------
+
+
+def test_a_new_pull_with_s3_off_never_reads_the_s3_rows(monkeypatch):
+    def read():
+        raise AssertionError("the S3 rows were read")
+
+    monkeypatch.setattr(pull_settings, "read_s3_settings", read)
+    assert backends_for_new_pull() == (BackendName.JHE,)
+
+
+def test_a_new_pull_gets_s3_when_it_is_on_and_its_rows_can_be_read():
+    saved("s3.enabled", "bool", True)
+    saved("s3.bucket", "string", "study-ehr-pulls")
+    assert backends_for_new_pull() == (BackendName.JHE, BackendName.S3)
+    saved("jhe.enabled", "bool", False)
+    assert backends_for_new_pull() == (BackendName.S3,)
+
+
+def test_a_new_pull_is_refused_when_s3_is_on_without_a_bucket():
+    """Not started, so nobody signs in at a hospital for a pull that cannot be delivered."""
+    saved("s3.enabled", "bool", True)
+    with pytest.raises(ValueError, match=r"^patient_access\.s3\.bucket is not set$"):
+        backends_for_new_pull()
+
+
+def test_a_new_pull_is_refused_when_a_rule_across_the_s3_keys_is_broken():
+    """By the settings' names and the rule's own text: pydantic's message would quote the
+    access key id."""
+    saved("s3.enabled", "bool", True)
+    saved("s3.bucket", "string", "study-ehr-pulls")
+    saved("s3.access_key_id", "string", "AKIAEXAMPLE")  # without its secret
+    with pytest.raises(ValueError, match="both the access key id and the secret") as e:
+        backends_for_new_pull()
+    assert not isinstance(e.value, PydanticValidationError)
+    assert str(e.value).startswith("the patient_access.s3 settings cannot be used together: ")
+    assert "AKIAEXAMPLE" not in str(e.value)
+
+
+def test_a_new_pull_is_refused_when_an_s3_row_holds_a_value_its_check_would_refuse():
+    """A row written around the settings page's validation is named like any other."""
+    saved("s3.enabled", "bool", True)
+    saved("s3.bucket", "string", "study-ehr-pulls")
+    JheSetting.objects.create(key=f"{PREFIX}.s3.encryption", value_type="string", value_string="rot13")
+    cache.clear()
+    with pytest.raises(ValueError, match=r"^patient_access\.s3\.encryption must be one of "):
+        backends_for_new_pull()
+    JheSetting.objects.filter(key=f"{PREFIX}.s3.encryption").delete()
+    JheSetting.objects.filter(key=f"{PREFIX}.s3.bucket").update(value_string="x")  # shorter than a bucket name
+    cache.clear()
+    with pytest.raises(ValueError, match=r"^patient_access\.s3\.bucket: ") as e:
+        backends_for_new_pull()
+    assert not isinstance(e.value, PydanticValidationError)
+
+
+def test_a_new_pull_is_refused_when_no_backend_is_on():
+    saved("jhe.enabled", "bool", False)
+    with pytest.raises(ValueError, match=r"set patient_access\.jhe\.enabled or patient_access\.s3\.enabled"):
+        backends_for_new_pull()
 
 
 @pytest.mark.parametrize(
