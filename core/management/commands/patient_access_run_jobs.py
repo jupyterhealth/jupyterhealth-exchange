@@ -1,7 +1,12 @@
-"""One sweep, for cron: run every runnable pull (queued, abandoned by a dead process, or a failed
-delivery due a retry), then delete orphaned working directories and long-expired sign-in
-attempts. Pulls normally run in a thread of the web process; without this sweep, a pull a
-restart or a crash dropped is never resumed and a failed delivery is never retried."""
+"""One sweep, for cron: delete this container's orphaned working directories and long-expired
+sign-in attempts, then run every runnable pull (queued, or dropped by a process that died or
+shut down), several at once. Pulls normally run in a thread of the web process, which also
+waits out its own delivery retries; without this sweep, a pull a restart or a crash dropped is
+never resumed.
+
+A sweep lasts as long as its pulls: one that fails a delivery here is kept, with its files, until
+its retries are done (about six minutes). The sweep keeps taking pulls that come due meanwhile,
+so it does not matter that cron starts no second sweep while one is running."""
 
 from __future__ import annotations
 
@@ -14,7 +19,7 @@ from patient_access.core.runner import sweep
 
 
 class Command(BaseCommand):
-    help = "Run every runnable patient access pull, then sweep orphaned working directories (cron, every minute)."
+    help = "Sweep orphaned working directories, then run every runnable patient access pull (cron, every minute)."
 
     def handle(self, *args: Any, **options: Any) -> None:
         try:
@@ -22,7 +27,7 @@ class Command(BaseCommand):
         except NotConfigured:
             self.stdout.write("USCDI Patient Access is off (PATIENT_ACCESS_ENABLED is not set); nothing to do.")
             return
-        ran = module.runner.drain()
         dirs, attempts = sweep(module.jobs, module.spool, module.attempts)
+        ran = module.runner.drain()
         if ran or dirs or attempts:
             self.stdout.write(f"ran {ran} pull(s); deleted {len(dirs)} working director(ies) and {attempts} attempt(s)")

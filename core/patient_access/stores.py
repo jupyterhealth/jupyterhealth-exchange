@@ -9,6 +9,7 @@ import logging
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 
+from cryptography.fernet import InvalidToken
 from django.db import transaction
 from django.db.models import DateTimeField, DurationField, ExpressionWrapper, F, Q, Value
 from django.db.models.functions import Now
@@ -16,6 +17,7 @@ from django.utils import timezone
 from pydantic import SecretStr, ValidationError
 
 from core.models import PatientAccessAuthAttempt, PatientAccessJob
+from patient_access.core.interfaces import JobGone, JobUnreadable, state_sha256
 from patient_access.core.lease import Lease, LeaseLost
 from patient_access.core.models import TERMINAL_STATUSES, AuthAttempt, Credentials, Job, JobId, JobStatus
 from patient_access.core.vocab import FailureCause, FailureKind
@@ -33,29 +35,47 @@ def _db_now_plus(delta: timedelta) -> ExpressionWrapper:
     return ExpressionWrapper(Now() + Value(delta, output_field=DurationField()), output_field=DateTimeField())
 
 
+UNKNOWN_ATTEMPT = "sign-in attempt"  # all a KeyError says: never the state
+CREDENTIALS_UNREADABLE = (
+    "the pull's credentials can no longer be read: the key they were encrypted with is not in "
+    "PATIENT_ACCESS_ENCRYPTION_KEYS"
+)
+
+
 class OrmAuthAttemptStore:
+    """The row is found by the SHA-256 of the state. The state itself is a live secret until the
+    callback spends it and is nowhere in the table: not the key, not in `body`."""
+
     def __init__(self, crypto: Crypto) -> None:
         self.crypto = crypto
 
     def create(self, attempt: AuthAttempt) -> None:
         PatientAccessAuthAttempt.objects.create(
-            state=attempt.state,
+            state_sha256=state_sha256(attempt.state),
             patient_id=attempt.patient_id,
             code_verifier_enc=self.crypto.encrypt(attempt.code_verifier.get_secret_value()),
-            body=attempt.model_dump(mode="json", exclude={"code_verifier"}),
+            body=attempt.model_dump(mode="json", exclude={"code_verifier", "state"}),
             expires_at=attempt.expires_at,
         )
 
     def consume(self, state: str) -> AuthAttempt:
         now = timezone.now()
+        digest = state_sha256(state)
         with transaction.atomic():
             spent = PatientAccessAuthAttempt.objects.filter(
-                state=state, used_at__isnull=True, expires_at__gt=now
+                state_sha256=digest, used_at__isnull=True, expires_at__gt=now
             ).update(used_at=now)
             if not spent:
-                raise KeyError(state)
-            row = PatientAccessAuthAttempt.objects.get(state=state)
-        return AuthAttempt.model_validate({**row.body, "code_verifier": self.crypto.decrypt(row.code_verifier_enc)})
+                raise KeyError(UNKNOWN_ATTEMPT)
+            row = PatientAccessAuthAttempt.objects.get(state_sha256=digest)
+        try:
+            verifier = self.crypto.decrypt(row.code_verifier_enc)
+        except InvalidToken:
+            # The key it was encrypted with was dropped. The attempt is spent and of no use:
+            # the patient starts again, as for any attempt that is not there.
+            log.error("a sign-in attempt's verifier no longer decrypts (a key was removed); the patient starts again")
+            raise KeyError(UNKNOWN_ATTEMPT) from None
+        return AuthAttempt.model_validate({**row.body, "state": state, "code_verifier": verifier})
 
     def sweep(self, older_than: timedelta) -> int:
         deleted, _ = PatientAccessAuthAttempt.objects.filter(expires_at__lt=timezone.now() - older_than).delete()
@@ -86,28 +106,43 @@ class OrmJobStore:
 
     @staticmethod
     def view(row: PatientAccessJob) -> Job:
-        """The row's job without its credentials: for read-only screens (the admin)."""
-        return Job.model_validate(row.body)
-
-    def _job(self, row: PatientAccessJob) -> Job:
+        """The row's job without its credentials, which are not decrypted: for read-only screens
+        (the admin, the patient's list), which must not depend on the encryption keys."""
         job = Job.model_validate(row.body)
-        job.credentials = self._credentials(row.credentials_enc)
         job.updated_at = row.updated_at
         return job
 
+    def _job(self, row: PatientAccessJob) -> Job:
+        """Raises JobUnreadable when the credentials no longer decrypt with any configured key."""
+        job = self.view(row)
+        try:
+            job.credentials = self._credentials(row.credentials_enc)
+        except InvalidToken:
+            raise JobUnreadable(FailureCause.CONFIGURATION, CREDENTIALS_UNREADABLE) from None
+        return job
+
     def _columns(self, job: Job) -> dict[str, object]:
-        """The row's own columns, from the job."""
+        """The columns a worker writes on every save. Not the patient, the FhirSource or the
+        data source: those are set once, when the job is created (`_links`). The row's foreign
+        keys then follow the database (a deleted FhirSource or data source nulls its column),
+        and a save by a pull still running never writes a deleted row's id back."""
         return {
             "status": job.status.value,
             "failure_cause": job.failure_cause.value if job.failure_cause else None,
-            "patient_id": job.participant.patient_id,
-            "fhir_source_id": job.participant.fhir_source_id,
-            "data_source_id": job.participant.data_source_id,
             "body": job.model_dump(mode="json"),
             "credentials_enc": self._credentials_enc(job.credentials),
             "working_dir": job.spool_ref,
             "retry_at": job.retry_at,
             "finished_at": job.finished_at,
+        }
+
+    @staticmethod
+    def _links(job: Job) -> dict[str, object]:
+        """The row's foreign keys, written when the job is created and never again."""
+        return {
+            "patient_id": job.participant.patient_id,
+            "fhir_source_id": job.participant.fhir_source_id,
+            "data_source_id": job.participant.data_source_id,
         }
 
     # --- JobStore
@@ -116,7 +151,7 @@ class OrmJobStore:
         row = PatientAccessJob(created_at=job.created_at)
         job = job.model_copy(update={"id": row.id})
         job.credentials = job.credentials.model_copy()
-        for name, value in self._columns(job).items():
+        for name, value in (self._links(job) | self._columns(job)).items():
             setattr(row, name, value)
         row.save(force_insert=True)
         job.updated_at = row.updated_at
@@ -126,7 +161,7 @@ class OrmJobStore:
         try:
             return self._job(PatientAccessJob.objects.get(id=job_id))
         except PatientAccessJob.DoesNotExist:
-            raise KeyError(job_id) from None
+            raise JobGone(job_id) from None
 
     def save(self, job: Job, lease: Lease) -> None:
         """An UPDATE of the job's columns only, fenced by the lease: the lease columns belong to
@@ -138,7 +173,7 @@ class OrmJobStore:
         if not updated:
             if PatientAccessJob.objects.filter(id=job.id).exists():
                 raise LeaseLost(job.id)
-            raise KeyError(job.id)
+            raise JobGone(job.id)
         job.updated_at = now
 
     def claim(self, job_id: JobId, worker: str, lease: timedelta) -> bool:
@@ -180,10 +215,11 @@ class OrmJobStore:
             raise LeaseLost(lease.job_id)
         return int(mine.values_list("crashes", flat=True).get())
 
-    def fail_crashed(self, lease: Lease, failure: str) -> None:
+    def fail_unloaded(self, lease: Lease, failure: str, cause: FailureCause) -> None:
         """Ends the job without loading it as a Job: the body may be exactly what fails to
-        validate. The body written back is the most that still reads as a failed job (`_ended`),
-        so the patient's list shows the failure rather than breaking on the row."""
+        validate, or the credentials what fails to decrypt. The body written back is the most
+        that still reads as a failed job (`_ended`), so the patient's list shows the failure
+        rather than breaking on the row, and it is erased as `Job.erase` erases any ended pull."""
         with transaction.atomic():
             row = PatientAccessJob.objects.select_for_update().filter(id=lease.job_id, lease_owner=lease.worker).first()
             if row is None:
@@ -191,8 +227,8 @@ class OrmJobStore:
             now = timezone.now()
             PatientAccessJob.objects.filter(id=row.id).update(
                 status=JobStatus.FAILED.value,
-                failure_cause=FailureCause.JHE.value,
-                body=self._ended(row, failure, now),
+                failure_cause=cause.value,
+                body=self._ended(row, failure, cause, now),
                 credentials_enc="",
                 retry_at=None,
                 finished_at=now,
@@ -200,17 +236,20 @@ class OrmJobStore:
             )
 
     @staticmethod
-    def _ended(row: PatientAccessJob, failure: str, now: datetime) -> Mapping[str, object]:
-        """The row's body as a terminal failure. First the body as it is with the ending fields
-        patched in; if that no longer validates, the same ending over only the parts that still
-        do (participant, source, the row's own columns), progress dropped; if even those are
-        gone, the patched body as it is, which the list then leaves out (`for_patient`)."""
+    def _ended(row: PatientAccessJob, failure: str, cause: FailureCause, now: datetime) -> Mapping[str, object]:
+        """The row's body as a terminal failure, without what an ended pull does not keep (the
+        hospital's patient id, the document records, the token's expiry). First the body as it
+        is with the ending fields patched in; if that no longer validates, the same ending over
+        only the parts that still do (participant, source, the row's own columns), progress
+        dropped. Either is erased by `Job.erase`, the pipeline's own. If even those are gone, the
+        patched body with the same fields removed by name, which the list then leaves out
+        (`for_patient`)."""
         body = dict(row.body) if isinstance(row.body, dict) else {}
         ending = {
             "status": JobStatus.FAILED.value,
             "failure": failure,
             "failure_kind": FailureKind.CONTACT_STUDY.value,
-            "failure_cause": FailureCause.JHE.value,
+            "failure_cause": cause.value,
             "retry_at": None,
             "finished_at": now.isoformat(),
         }
@@ -227,22 +266,29 @@ class OrmJobStore:
         }
         for candidate in (patched, skeleton):
             try:
-                return Job.model_validate(candidate).model_dump(mode="json")
+                job = Job.model_validate(candidate)
             except ValidationError:
                 continue
-        log.warning("pull %s ended by the crash cap, but its row no longer reads as a job", row.id)
-        return patched
+            job.erase()
+            return job.model_dump(mode="json")
+        log.warning("pull %s was ended, but its row no longer reads as a job", row.id)
+        source = patched.get("source")
+        return {
+            **{k: v for k, v in patched.items() if k not in ("documents", "token_expires_at")},
+            "source": {**source, "ehr_patient_id": None} if isinstance(source, dict) else None,
+        }
 
     def for_patient(self, patient_id: int, data_source_id: int | None = None, limit: int = 20) -> list[Job]:
         """A patient's pulls, newest first (for the "your pulls" screens), for one data source
-        when given. A row the crash cap ended with nothing left to read is left out."""
+        when given. Read without the credentials (`view`), so a pull whose key was dropped is
+        listed like any other. A row that was ended with nothing left to read is left out."""
         rows = PatientAccessJob.objects.filter(patient_id=patient_id)
         if data_source_id is not None:
             rows = rows.filter(data_source_id=data_source_id)
         out: list[Job] = []
         for row in rows.order_by("-created_at")[:limit]:
             try:
-                out.append(self._job(row))
+                out.append(self.view(row))
             except ValidationError:
                 log.warning("pull %s left out of the patient's list: its row no longer reads as a job", row.id)
         return out

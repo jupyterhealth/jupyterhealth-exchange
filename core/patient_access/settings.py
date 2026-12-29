@@ -1,10 +1,15 @@
 """The pull's runtime settings: `JheSetting` rows under `patient_access.`, registered with the
-settings registry so a bad value is refused when an operator saves it, and read once per job
-attempt (`read_patient_access_settings`), so an operator's fix is picked up by the next attempt.
+settings registry so a bad value is refused when an operator saves it, and read by each job
+attempt, so an operator's fix is picked up by the next attempt: what every pull needs at its
+start (`read_patient_access_settings`), the S3 rows when a delivery to S3 is attempted
+(`read_s3_settings`).
 
 Two rows turn the storage backends on and off: `patient_access.jhe.enabled` (default on: every
 install but a bucket-only one writes into JHE's own store) and `patient_access.s3.enabled`
-(default off). The S3 rows matter only when S3 is on. Every key has a default except the bucket.
+(default off). The switches decide which backends a new pull gets (`enabled_backends`) and
+nothing about a pull already started: it delivers to the backends it recorded. So the S3 rows
+matter to every pull that delivers to S3, whatever the switch says by then, and to no other
+pull. Every key has a default except the bucket.
 """
 
 from __future__ import annotations
@@ -67,7 +72,8 @@ def enabled_backends() -> tuple[BackendName, ...]:
 
 
 def read_s3_settings() -> S3Settings:
-    """Raises ValueError (the bucket is not set) or pydantic's ValidationError (a cross-key rule)."""
+    """The S3 rows as they stand now, whether or not S3 is switched on: for a delivery to S3.
+    Raises ValueError (the bucket is not set) or pydantic's ValidationError (a cross-key rule)."""
     bucket = _text("s3.bucket")
     if bucket is None:
         raise ValueError(f"{PREFIX}.s3.bucket is not set")
@@ -85,15 +91,10 @@ def read_s3_settings() -> S3Settings:
 
 
 def read_patient_access_settings() -> PatientAccessSettings:
-    """The snapshot a worker reads at the start of an attempt. Raises ValueError or pydantic's
-    ValidationError for a configuration a pull cannot run with: no backend on, S3 on without a
-    bucket, a rule across keys."""
-    backends = enabled_backends()
-    if not backends:
-        raise ValueError(f"no storage backend is enabled: set {PREFIX}.jhe.enabled or {PREFIX}.s3.enabled")
+    """The snapshot a worker reads at the start of an attempt: what every pull needs. Not the
+    switches and not the S3 rows, so neither can stall a pull they do not concern. Raises
+    pydantic's ValidationError for a value a pull cannot run with."""
     return PatientAccessSettings(
-        backends=backends,
-        s3=read_s3_settings() if BackendName.S3 in backends else None,
         documents=DocumentCaps(
             max_count=_int("documents.max_count", _CAPS.max_count),
             max_bytes_each=_int("documents.max_bytes_each", _CAPS.max_bytes_each),
@@ -264,9 +265,11 @@ SPECS: tuple[SettingSpec, ...] = (
         value_type=_STRING,
         help_text=(
             f"{_UPA}: the object key's prefix, as a template; JHE appends the pull's start time and job id, "
-            "then bundle.json, so no two pulls share a key. Fields: {attrs.patient_id}, {attrs.data_source_id}, "
-            "{attrs.fhir_source_id}, {participant.ref}, {source.id}, {source.vendor}, {source.brand_name}, "
-            "{source.facility_id}. Empty: the default."
+            "then bundle.json, so no two pulls share a key. Fields, and no others: {attrs.patient_id}, "
+            "{attrs.data_source_id}, {attrs.fhir_source_id}, {attrs.fhir_source_uri}, {participant.ref}, "
+            "{participant.provider}, {source.id}, {source.vendor}, {source.brand_id}, {source.brand_name}, "
+            "{source.facility_id}. The hospital's own patient id is not available: keys are written to "
+            "access logs. Empty: the default."
         ),
         example=DEFAULT_LAYOUT,
         validator=validate_layout,

@@ -6,14 +6,24 @@ from datetime import timedelta
 
 import pytest
 
+from patient_access.core.interfaces import JobGone
 from patient_access.core.lease import Lease, LeaseLost
-from patient_access.core.models import JobStatus
-from patient_access.core.runner import LAPSE_MARGIN, MAX_CRASHES, JobRunner, _Heartbeat, sweep
+from patient_access.core.models import JobStatus, RunOutcome
+from patient_access.core.runner import LAPSE_MARGIN, MAX_CRASHES, JobRunner, SpoolCleaner, _Heartbeat, sweep
 from patient_access.core.vocab import FailureCause, FailureKind
 from patient_access.dispatch.thread import ThreadDispatcher
 from patient_access.testing.memory import MemoryAttemptStore, MemoryJobStore, MemorySpool
 
 from .helpers import Clock, job
+
+
+def ran(jobs, lease, status=None):
+    """What a run hands the runner: the job as stored, moved to `status` first when given."""
+    j = jobs.get(lease.job_id)
+    if status is not None:
+        j.status = status
+        jobs.save(j, lease)
+    return RunOutcome(job=j)
 
 
 def test_a_leased_job_cannot_be_claimed_by_another_worker():
@@ -107,16 +117,13 @@ def test_one_crashing_job_never_holds_up_the_others():
     MAX_CRASHES sweeps the broken one is ended."""
     jobs = MemoryJobStore(Clock())
     poison, victim = jobs.create(job("j1")), jobs.create(job("j2"))
-    ran = []
+    visited = []
 
     def run(lease):
-        ran.append(lease.job_id)
+        visited.append(lease.job_id)
         if lease.job_id == poison.id:
             raise KeyError("blob")
-        j = jobs.get(lease.job_id)
-        j.status = JobStatus.DONE
-        jobs.save(j, lease)
-        return j
+        return ran(jobs, lease, JobStatus.DONE)
 
     runner = JobRunner(jobs, run)
     assert runner.drain() == 2  # each once
@@ -124,7 +131,7 @@ def test_one_crashing_job_never_holds_up_the_others():
     for _ in range(MAX_CRASHES - 1):
         runner.drain()
     assert jobs.get(poison.id).status is JobStatus.FAILED
-    assert runner.drain() == 0 and ran.count(poison.id) == MAX_CRASHES
+    assert runner.drain() == 0 and visited.count(poison.id) == MAX_CRASHES
 
 
 def test_the_heartbeat_renews_the_lease_while_the_job_runs():
@@ -141,7 +148,7 @@ def test_the_heartbeat_renews_the_lease_while_the_job_runs():
 
     def slow(lease):
         assert renewed.wait(timeout=5)
-        return jobs.get(lease.job_id)
+        return ran(jobs, lease)
 
     runner = JobRunner(jobs, slow, lease=timedelta(seconds=0.3), worker=lambda: "w")
     assert runner.run(j.id) and renewed.is_set()
@@ -193,22 +200,20 @@ def test_the_heartbeat_retries_a_failing_renewal_and_gives_up_a_margin_before_th
 def test_drain_runs_every_runnable_job_once():
     jobs = MemoryJobStore(Clock())
     ids = [jobs.create(job(f"j{i}")).id for i in range(3)]
-    ran = []
+    visited = []
 
     def finish(lease):
-        ran.append(lease.job_id)
-        j = jobs.get(lease.job_id)
-        j.status = JobStatus.DONE
-        jobs.save(j, lease)
-        return j
+        visited.append(lease.job_id)
+        return ran(jobs, lease, JobStatus.DONE)
 
-    assert JobRunner(jobs, finish).drain() == 3 and sorted(ran) == sorted(ids)
+    assert JobRunner(jobs, finish).drain() == 3 and sorted(visited) == sorted(ids)
 
 
 def test_drain_visits_a_job_that_stays_runnable_once():
     jobs = MemoryJobStore(Clock())
     jobs.create(job())
-    assert JobRunner(jobs, lambda lease: jobs.get(lease.job_id)).drain() == 1
+    runner = JobRunner(jobs, lambda lease: ran(jobs, lease))
+    assert runner.drain() == 1 and jobs.crashes == {}
 
 
 def test_release_all_frees_what_the_process_holds():
@@ -219,7 +224,7 @@ def test_release_all_frees_what_the_process_holds():
     def blocking(lease):
         started.set()
         finish.wait(timeout=5)
-        return jobs.get(lease.job_id)
+        return ran(jobs, lease)
 
     runner = JobRunner(jobs, blocking, worker=lambda: "web")
     ThreadDispatcher(runner.run).dispatch(j.id)
@@ -245,12 +250,12 @@ def test_two_workers_on_one_job_at_once_run_it_exactly_once():
     jobs = MemoryJobStore(Clock())
     j = jobs.create(job())
     gate = threading.Event()
-    ran = []
+    workers = []
 
     def slow(lease):
-        ran.append(lease.worker)
+        workers.append(lease.worker)
         gate.wait(2)
-        return jobs.get(lease.job_id)
+        return ran(jobs, lease)
 
     results = {}
 
@@ -264,7 +269,7 @@ def test_two_workers_on_one_job_at_once_run_it_exactly_once():
     gate.set()
     for t in threads:
         t.join(timeout=5)
-    assert sorted(results.values()) == [False, True] and len(ran) == 1
+    assert sorted(results.values()) == [False, True] and len(workers) == 1
 
 
 def test_runner_lines_carry_the_job_id_for_structured_handlers(caplog):
@@ -283,3 +288,266 @@ def test_runner_lines_carry_the_job_id_for_structured_handlers(caplog):
     assert lines
     assert all(getattr(r, "job_id", None) == j.id for r in lines)
     assert all(r.getMessage().startswith(f"job {j.id} [lease]") for r in lines)
+
+
+# --- the hold between delivery attempts ------------------------------------------------------
+
+
+def retrying(jobs, clock, runs, attempts=1, wait=timedelta(minutes=1)):
+    """A run that fails its delivery `attempts` times, then delivers: each failure leaves the
+    job retrying, due after `wait`, as the pipeline does."""
+
+    def run(lease):
+        runs.append(lease.worker)
+        j = jobs.get(lease.job_id)
+        failed = len(runs) <= attempts
+        j.status = JobStatus.RETRYING if failed else JobStatus.DONE
+        j.retry_at = clock() + wait if failed else None
+        jobs.save(j, lease)
+        return RunOutcome(job=j, delivery_retry_at=j.retry_at)
+
+    return run
+
+
+def test_a_job_whose_delivery_failed_is_kept_and_retried_by_the_same_worker_when_due():
+    """The files are on this worker's disk: it keeps the lease through the wait and runs the
+    retry itself, until the job is no longer waiting on a delivery."""
+    clock = Clock()
+    jobs = MemoryJobStore(clock)
+    j = jobs.create(job())
+    runs, waited, others = [], [], []
+
+    def wait(seconds):
+        waited.append(seconds)
+        clock.advance(seconds=seconds)
+        # Another worker looking for work, each time the wait wakes: at the last one the retry
+        # is due, and only the lease keeps the job from it.
+        others.append(jobs.claim_next("sweep", timedelta(seconds=60)))
+        return False
+
+    runner = JobRunner(
+        jobs,
+        retrying(jobs, clock, runs, attempts=2),
+        lease=timedelta(hours=1),
+        worker=lambda: "web",
+        clock=clock,
+        wait=wait,
+    )
+    assert runner.run(j.id)
+    assert runs == ["web", "web", "web"] and jobs.get(j.id).status is JobStatus.DONE
+    assert sum(waited) == pytest.approx(120) and max(waited) <= 1  # two waits of a minute, in short checks
+    assert others and set(others) == {None}
+    assert jobs.claim_next("sweep", timedelta(seconds=60)) is None  # done, and released
+
+
+def test_shutdown_during_the_wait_releases_the_lease_and_does_not_run_the_job_again():
+    clock = Clock()
+    jobs = MemoryJobStore(clock)
+    j = jobs.create(job())
+    runs = []
+    runner = JobRunner(jobs, retrying(jobs, clock, runs, wait=timedelta(minutes=5)), worker=lambda: "web", clock=clock)
+    thread = threading.Thread(target=runner.run, args=(j.id,))
+    thread.start()
+    deadline = time.monotonic() + 5
+    while not runs and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not jobs.claim(j.id, "sweep", timedelta(seconds=60))  # held while it waits
+    runner.release_all()
+    thread.join(timeout=5)
+    assert not thread.is_alive() and runs == ["web"]
+    held = jobs.get(j.id)
+    assert held.status is JobStatus.RETRYING and held.retry_at == clock() + timedelta(minutes=5)
+    assert jobs.claim(j.id, "sweep", timedelta(seconds=60))  # the sweep takes it from here
+
+
+def test_a_lease_lost_during_the_wait_ends_it_without_another_run():
+    clock = Clock()
+    jobs = MemoryJobStore(clock)
+    j = jobs.create(job())
+    runs, leases = [], []
+    inner = retrying(jobs, clock, runs)
+
+    def run(lease):
+        leases.append(lease)
+        return inner(lease)
+
+    def wait(seconds):
+        leases[0].cancel()  # what the heartbeat does when the row has a new owner
+        return False
+
+    runner = JobRunner(jobs, run, lease=timedelta(hours=1), clock=clock, wait=wait)
+    assert runner.run(j.id) and len(runs) == 1
+
+
+def test_a_run_that_is_not_waiting_on_a_delivery_is_released_at_once():
+    """Settings that cannot be used leave a retry time too, but no end to the wait is known:
+    that job goes back to the sweep."""
+    clock = Clock()
+    jobs = MemoryJobStore(clock)
+    j = jobs.create(job())
+    runs = []
+
+    def run(lease):
+        runs.append(1)
+        held = jobs.get(lease.job_id)
+        held.status, held.retry_at = JobStatus.RETRYING, clock() + timedelta(minutes=5)
+        jobs.save(held, lease)
+        return RunOutcome(job=held)
+
+    def never(seconds):
+        raise AssertionError("the runner waited")
+
+    assert JobRunner(jobs, run, clock=clock, wait=never).run(j.id) and runs == [1]
+    assert jobs.claim(j.id, "sweep", timedelta(seconds=60))
+
+
+# --- the sweep's pool ------------------------------------------------------------------------
+
+
+def test_a_sweep_runs_two_pulls_at_once():
+    jobs = MemoryJobStore(Clock())
+    ids = [jobs.create(job(f"j{i}")).id for i in range(2)]
+    together = threading.Barrier(2, timeout=5)
+
+    def run(lease):
+        together.wait()  # passes only when both are running
+        return ran(jobs, lease, JobStatus.DONE)
+
+    assert JobRunner(jobs, run).drain(workers=2) == 2
+    assert [jobs.get(i).status for i in ids] == [JobStatus.DONE, JobStatus.DONE] and jobs.crashes == {}
+
+
+def test_a_sweep_runs_no_more_pulls_at_once_than_its_pool():
+    jobs = MemoryJobStore(Clock())
+    for i in range(6):
+        jobs.create(job(f"j{i}"))
+    lock, running, most = threading.Lock(), [0], [0]
+
+    def run(lease):
+        with lock:
+            running[0] += 1
+            most[0] = max(most[0], running[0])
+        time.sleep(0.05)
+        with lock:
+            running[0] -= 1
+        return ran(jobs, lease, JobStatus.DONE)
+
+    assert JobRunner(jobs, run).drain(workers=2, poll=timedelta(seconds=0.01)) == 6 and most[0] == 2
+
+
+def test_a_pull_that_comes_due_during_the_sweep_is_picked_up_while_the_first_still_runs():
+    jobs = MemoryJobStore(Clock())
+    first = jobs.create(job("j1"))
+    late_ran = threading.Event()
+    overlapped = []
+
+    def run(lease):
+        if lease.job_id == first.id:
+            jobs.create(job("j2"))  # comes due while the sweep is running
+            overlapped.append(late_ran.wait(timeout=5))  # and runs before this one ends
+        else:
+            late_ran.set()
+        return ran(jobs, lease, JobStatus.DONE)
+
+    assert JobRunner(jobs, run).drain(workers=2, poll=timedelta(seconds=0.02)) == 2
+    assert overlapped == [True]
+
+
+def test_each_pool_thread_runs_the_hosts_cleanup_when_its_job_ends():
+    """JHE closes the thread's database connection there."""
+    jobs = MemoryJobStore(Clock())
+    for i in range(3):
+        jobs.create(job(f"j{i}"))
+    cleaned = []
+    runner = JobRunner(
+        jobs,
+        lambda lease: ran(jobs, lease, JobStatus.DONE),
+        on_thread_exit=lambda: cleaned.append(threading.current_thread().name),
+    )
+    assert runner.drain(workers=2) == 3
+    assert len([name for name in cleaned if name.startswith("pa-sweep")]) == 3
+
+
+# --- a job deleted, or unreadable ------------------------------------------------------------
+
+
+def test_a_job_deleted_while_it_runs_stops_the_worker_without_counting_a_crash(caplog):
+    jobs = MemoryJobStore(Clock())
+    j = jobs.create(job())
+
+    def run(lease):
+        held = jobs.get(lease.job_id)
+        jobs.delete(lease.job_id)  # its patient was deleted
+        jobs.save(held, lease)
+        raise AssertionError("the save went through")
+
+    with caplog.at_level("WARNING", logger="patient_access"):
+        assert JobRunner(jobs, run).run(j.id)
+    assert jobs.crashes == {} and "deleted while it ran" in caplog.text and "run failed" not in caplog.text
+    with pytest.raises(JobGone):
+        jobs.get(j.id)
+
+
+def test_a_job_that_can_no_longer_be_loaded_is_ended_at_once_with_its_cause():
+    """Not three crashes and "failed unexpectedly": the store says why, and the runner ends it."""
+    jobs = MemoryJobStore(Clock())
+    j = jobs.create(job())
+    jobs.unreadable.add(j.id)
+    assert JobRunner(jobs, lambda lease: ran(jobs, lease)).run(j.id)
+    ended = jobs.get(j.id)
+    assert ended.status is JobStatus.FAILED and ended.failure_cause is FailureCause.CONFIGURATION
+    assert ended.failure_kind is FailureKind.CONTACT_STUDY and "credentials" in ended.failure
+    assert jobs.crashes == {}
+
+
+def test_a_job_ended_by_the_crash_cap_keeps_nothing_an_ended_pull_does_not():
+    jobs = MemoryJobStore(Clock())
+    j = jobs.create(job())
+    assert j.source.ehr_patient_id == "p1" and j.token_expires_at is not None
+
+    def explode(lease):
+        raise RuntimeError("bug")
+
+    runner = JobRunner(jobs, explode)
+    for _ in range(MAX_CRASHES):
+        runner.run(j.id)
+    ended = jobs.get(j.id)
+    assert ended.status is JobStatus.FAILED
+    assert ended.source.ehr_patient_id is None and ended.token_expires_at is None
+    assert ended.documents.records == [] and ended.documents.summary is not None
+
+
+# --- cleaning a process's own disk -----------------------------------------------------------
+
+
+def test_the_cleaner_deletes_what_no_live_job_refers_to_and_never_raises():
+    jobs, spool = MemoryJobStore(Clock()), MemorySpool()
+    live = jobs.create(job())
+    live.spool_ref = "live"
+    jobs.save(live, jobs.lease_for(live.id))
+    spool.open("live", b"k" * 32)
+    spool.open("orphan", b"k" * 32)
+    cleaner = SpoolCleaner(jobs, spool)
+    assert cleaner.clean() == ["orphan"] and list(spool.handles) == ["live"]
+
+    def broken():
+        raise ConnectionError("database down")
+
+    jobs.live_spool_refs = broken
+    assert cleaner.clean() == []
+
+
+def test_the_cleaners_timer_starts_once_and_cleans_until_stopped():
+    jobs, spool = MemoryJobStore(Clock()), MemorySpool()
+    closed = []
+    cleaner = SpoolCleaner(jobs, spool, every=timedelta(seconds=0.02), on_thread_exit=lambda: closed.append(1))
+    before = threading.active_count()
+    cleaner.start()
+    cleaner.start()
+    assert threading.active_count() == before + 1
+    spool.open("orphan", b"k" * 32)
+    deadline = time.monotonic() + 5
+    while (spool.handles or not closed) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    cleaner.stop()
+    assert spool.handles == {} and closed  # the timer's thread ran the host's cleanup after its pass

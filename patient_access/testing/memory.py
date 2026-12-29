@@ -8,7 +8,14 @@ from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
-from patient_access.core.interfaces import DeliveryFailed, DeliveryProgress, SpoolHandle
+from patient_access.core.interfaces import (
+    DeliveryFailed,
+    DeliveryProgress,
+    JobGone,
+    JobUnreadable,
+    SpoolHandle,
+    state_sha256,
+)
 from patient_access.core.lease import Lease, LeaseLost
 from patient_access.core.models import (
     TERMINAL_STATUSES,
@@ -37,20 +44,24 @@ def utcnow() -> datetime:
 
 
 class MemoryAttemptStore:
+    """Keyed by the SHA-256 of the state, and holding each attempt without it, as a database
+    store does: the state itself is nowhere in the store."""
+
     def __init__(self, clock: Callable[[], datetime] = utcnow) -> None:
         self.clock = clock
         self.attempts: dict[str, AuthAttempt] = {}
         self.used: set[str] = set()
 
     def create(self, attempt: AuthAttempt) -> None:
-        self.attempts[attempt.state] = attempt
+        self.attempts[state_sha256(attempt.state)] = attempt.model_copy(update={"state": ""})
 
     def consume(self, state: str) -> AuthAttempt:
-        attempt = self.attempts.get(state)
-        if attempt is None or state in self.used or attempt.expires_at <= self.clock():
-            raise KeyError(state)
-        self.used.add(state)
-        return attempt
+        key = state_sha256(state)
+        attempt = self.attempts.get(key)
+        if attempt is None or key in self.used or attempt.expires_at <= self.clock():
+            raise KeyError("sign-in attempt")
+        self.used.add(key)
+        return attempt.model_copy(update={"state": state})
 
     def sweep(self, older_than: timedelta) -> int:
         cutoff = self.clock() - older_than
@@ -69,6 +80,7 @@ class MemoryJobStore:
         self._leases: dict[JobId, tuple[str, datetime]] = {}
         self._owners: dict[JobId, str] = {}  # the last worker to claim each job, like the row's column
         self.crashes: dict[JobId, int] = {}
+        self.unreadable: set[JobId] = set()  # jobs `get` refuses, as a row whose credentials no longer decrypt
         self._lock = threading.Lock()
         self.saves = 0
 
@@ -85,12 +97,24 @@ class MemoryJobStore:
         return self._copy(job)
 
     def get(self, job_id: JobId) -> Job:
-        return self._copy(self._jobs[job_id])
+        if job_id in self.unreadable:
+            raise JobUnreadable(FailureCause.CONFIGURATION, "the pull's credentials can no longer be read")
+        try:
+            return self._copy(self._jobs[job_id])
+        except KeyError:
+            raise JobGone(job_id) from None
+
+    def delete(self, job_id: JobId) -> None:
+        """Drop the job as a cascade would, whoever holds it. Not part of the interface: for tests."""
+        with self._lock:
+            self._jobs.pop(job_id, None)
+            self._leases.pop(job_id, None)
+            self._owners.pop(job_id, None)
 
     def save(self, job: Job, lease: Lease) -> None:
         with self._lock:
             if job.id not in self._jobs:
-                raise KeyError(job.id)
+                raise JobGone(job.id)
             if self._owners.get(job.id) != lease.worker:
                 raise LeaseLost(job.id)
             self.saves += 1
@@ -149,15 +173,17 @@ class MemoryJobStore:
             self.crashes[lease.job_id] = self.crashes.get(lease.job_id, 0) + 1
             return self.crashes[lease.job_id]
 
-    def fail_crashed(self, lease: Lease, failure: str) -> None:
+    def fail_unloaded(self, lease: Lease, failure: str, cause: FailureCause) -> None:
         with self._lock:
             if self._owners.get(lease.job_id) != lease.worker:
                 raise LeaseLost(lease.job_id)
             job = self._jobs[lease.job_id]
             job.status, job.failure = JobStatus.FAILED, failure
-            job.failure_kind, job.failure_cause = FailureKind.CONTACT_STUDY, FailureCause.JHE
-            job.credentials.clear()
+            job.failure_kind, job.failure_cause = FailureKind.CONTACT_STUDY, cause
+            job.erase()
+            job.retry_at = None
             job.finished_at = self.clock()
+            self.unreadable.discard(lease.job_id)
 
     def for_patient(self, patient_id: int, data_source_id: int | None = None, limit: int = 20) -> list[Job]:
         """A patient's jobs, newest first, for one data source when given."""

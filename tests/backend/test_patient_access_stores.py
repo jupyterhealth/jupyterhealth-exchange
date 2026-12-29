@@ -1,18 +1,28 @@
 """The pull's two tables and the engine's stores over them: encryption at rest, single use, the
 columns an operator queries, leases, the crash cap, and what the foreign keys do."""
 
+import json
 from datetime import timedelta
 
 import pytest
 from cryptography.fernet import Fernet
+from django.forms.models import model_to_dict
 from django.utils import timezone
 from pydantic import ValidationError
 
-from core.models import FhirSource, PatientAccessAuthAttempt, PatientAccessJob
+from core.models import DataSource, FhirSource, PatientAccessAuthAttempt, PatientAccessJob
 from core.patient_access.crypto import ConfigError, Crypto
 from core.patient_access.stores import OrmAuthAttemptStore, OrmJobStore
+from patient_access.core.interfaces import JobGone, JobUnreadable, state_sha256
 from patient_access.core.lease import Lease, LeaseLost
-from patient_access.core.models import JobStatus
+from patient_access.core.models import (
+    DocumentRecord,
+    DocumentResult,
+    DocumentSource,
+    JobStatus,
+    RunOutcome,
+)
+from patient_access.core.runner import JobRunner
 from patient_access.core.vocab import FailureCause, FailureKind
 from patient_access.tests.helpers import attempt, job, participant
 
@@ -51,10 +61,42 @@ def test_an_attempt_round_trips_with_the_verifier_encrypted(crypto, patient):
     store = OrmAuthAttemptStore(crypto)
     a = attempt(patient_id=patient.id, expires_at=timezone.now() + timedelta(minutes=10))
     store.create(a)
-    row = PatientAccessAuthAttempt.objects.get(state=a.state)
+    row = PatientAccessAuthAttempt.objects.get(state_sha256=state_sha256(a.state))
     assert row.patient_id == patient.id
     assert "verifier" not in row.code_verifier_enc and "verifier" not in str(row.body)
     assert store.consume(a.state) == a
+
+
+def test_the_state_is_nowhere_in_the_table_only_its_hash(crypto, patient):
+    """The state is a live secret until the callback spends it: a read of the table must not
+    be enough to finish someone's sign-in."""
+    store = OrmAuthAttemptStore(crypto)
+    a = attempt(state="a-live-state-value", patient_id=patient.id, expires_at=timezone.now() + timedelta(minutes=10))
+    store.create(a)
+    row = PatientAccessAuthAttempt.objects.get()
+    assert isinstance(row.pk, int) and row.state_sha256 == state_sha256("a-live-state-value")
+    assert len(row.state_sha256) == 64 and "state" not in row.body
+    assert "a-live-state-value" not in json.dumps(model_to_dict(row), default=str)
+    back = store.consume("a-live-state-value")
+    assert back == a and back.state == "a-live-state-value"  # put back for the caller
+
+
+def test_an_unknown_state_is_a_key_error_that_does_not_carry_it(crypto, patient):
+    with pytest.raises(KeyError) as e:
+        OrmAuthAttemptStore(crypto).consume("a-guessed-state-value")
+    assert "a-guessed-state-value" not in str(e.value) and "a-guessed-state-value" not in repr(e.value)
+
+
+def test_an_attempt_whose_verifier_no_longer_decrypts_is_an_attempt_that_is_not_there(crypto, patient):
+    """The key it was written with was dropped: the patient starts again, as for any spent or
+    unknown attempt, and the callback does not 500."""
+    OrmAuthAttemptStore(crypto).create(
+        attempt(state="s1", patient_id=patient.id, expires_at=timezone.now() + timedelta(minutes=10))
+    )
+    rotated_out = OrmAuthAttemptStore(Crypto([Fernet.generate_key().decode()]))
+    with pytest.raises(KeyError) as e:
+        rotated_out.consume("s1")
+    assert "s1" not in str(e.value)
 
 
 def test_an_attempt_is_single_use_and_expires(crypto, patient):
@@ -104,6 +146,50 @@ def test_a_job_round_trips_with_its_credentials_encrypted_and_its_keys_as_column
     assert store.live_spool_refs() == frozenset({"dir-1"})
     with pytest.raises(KeyError):
         store.get("missing")
+
+
+@pytest.mark.parametrize("status", [JobStatus.FETCHING, JobStatus.RETRYING])
+def test_a_save_after_the_fhir_source_or_data_source_was_deleted_goes_through(
+    crypto, patient, device, fhir_source, status
+):
+    """The row's foreign keys are written once, at create. A pull still running when its
+    FhirSource or data source is deleted keeps saving; the database has nulled the columns and
+    the next save leaves them alone (writing the old ids back would violate the keys)."""
+    store = OrmJobStore(crypto)
+    other = DataSource.objects.create(name="a device that goes away")
+    j = store.create(
+        pull(
+            patient,
+            device,
+            fhir_source,
+            status=status,
+            participant=participant(patient_id=patient.id, data_source_id=other.id, fhir_source_id=fhir_source.id),
+        )
+    )
+    lease = leased(store, j.id)
+    held = store.get(j.id)
+    fhir_source.delete()
+    other.delete()
+    held.runs += 1
+    store.save(held, lease)
+    row = PatientAccessJob.objects.get(id=j.id)
+    assert row.fhir_source_id is None and row.data_source_id is None and row.patient_id == patient.id
+    assert row.body["runs"] == 1 and row.status == status.value
+
+
+def test_a_job_whose_row_was_deleted_is_gone_to_get_and_to_save(crypto, patient, device, fhir_source):
+    """A worker still holding the job finds out at its next save, and can tell it from a lease
+    lost to another worker."""
+    store = OrmJobStore(crypto)
+    j = store.create(pull(patient, device, fhir_source))
+    lease = leased(store, j.id)
+    held = store.get(j.id)
+    PatientAccessJob.objects.filter(id=j.id).delete()
+    with pytest.raises(JobGone):
+        store.save(held, lease)
+    with pytest.raises(JobGone):
+        store.get(j.id)
+    assert issubclass(JobGone, KeyError) and not store.renew(j.id, "a", timedelta(seconds=60))
 
 
 def test_leases_claim_renew_release_and_claim_next(crypto, patient, device, fhir_source):
@@ -171,7 +257,7 @@ def test_a_crashing_job_is_ended_even_when_its_body_no_longer_loads(crypto, pati
         store.get(j.id)
     lease = leased(store, j.id)
     assert [store.record_crash(lease) for _ in range(2)] == [1, 2]
-    store.fail_crashed(lease, "stopped after 3 runs that failed unexpectedly")
+    store.fail_unloaded(lease, "stopped after 3 runs that failed unexpectedly", FailureCause.JHE)
     row = PatientAccessJob.objects.get(id=j.id)
     assert row.status == JobStatus.FAILED.value and row.failure_cause == FailureCause.JHE.value
     assert row.credentials_enc == "" and row.finished_at
@@ -194,13 +280,126 @@ def test_a_crash_capped_job_whose_progress_no_longer_loads_still_reads_as_a_fail
     PatientAccessJob.objects.filter(id=j.id).update(body=body)
     with pytest.raises(ValidationError):
         store.get(j.id)
-    store.fail_crashed(leased(store, j.id), "stopped after 3 runs that failed unexpectedly")
+    store.fail_unloaded(leased(store, j.id), "stopped after 3 runs that failed unexpectedly", FailureCause.JHE)
     ended = store.get(j.id)
     assert ended.status is JobStatus.FAILED and ended.failure_kind is FailureKind.CONTACT_STUDY
     assert ended.failure_cause is FailureCause.JHE
     assert ended.outcomes == [] and ended.finished_at is not None and ended.deliveries == j.deliveries
     assert ended.source.brand_name == j.source.brand_name and ended.participant == j.participant
     assert [x.id for x in store.for_patient(patient.id)] == [j.id]
+
+
+HOSPITAL_PATIENT_ID = "eHOSPITAL-PATIENT-0001"
+DOCUMENT = DocumentRecord(
+    blob_id="b" * 16,
+    source=DocumentSource.DOCUMENT_REFERENCE,
+    referenced_by="DocumentReference/eHOSPITAL-NOTE-0001",
+    attachment_index=0,
+    content_type="application/pdf",
+    result=DocumentResult.STORED,
+    size=10,
+    sha256="0" * 64,
+)
+
+
+def mid_pull(patient, device, fhir_source):
+    """A pull as its row is while it runs: the hospital's patient id and a document record on it."""
+    j = pull(patient, device, fhir_source, status=JobStatus.FETCHING)
+    j.source = j.source.model_copy(update={"ehr_patient_id": HOSPITAL_PATIENT_ID})
+    j.documents.record(DOCUMENT)
+    return j
+
+
+def assert_erased(row):
+    """What `_finish` leaves of any ended pull: no hospital patient id, no document records
+    (their counts stay), no token expiry, no credentials."""
+    text = json.dumps(row.body)
+    assert HOSPITAL_PATIENT_ID not in text and "eHOSPITAL-NOTE-0001" not in text
+    assert row.credentials_enc == "" and row.body.get("token_expires_at") is None
+
+
+def test_a_crash_capped_pull_is_erased_like_any_ended_pull(crypto, patient, device, fhir_source):
+    store = OrmJobStore(crypto)
+    j = store.create(mid_pull(patient, device, fhir_source))
+    assert HOSPITAL_PATIENT_ID in json.dumps(PatientAccessJob.objects.get(id=j.id).body)
+    store.fail_unloaded(leased(store, j.id), "stopped after 3 runs that failed unexpectedly", FailureCause.JHE)
+    row = PatientAccessJob.objects.get(id=j.id)
+    assert_erased(row)
+    ended = store.get(j.id)
+    assert ended.status is JobStatus.FAILED and ended.source.ehr_patient_id is None
+    assert ended.documents.records == [] and ended.documents.summary.stored == 1  # the count stays
+    assert ended.documents.summary.bytes == 10 and ended.source.brand_name == j.source.brand_name
+
+
+def test_a_crash_capped_pull_whose_progress_no_longer_loads_is_erased_too(crypto, patient, device, fhir_source):
+    """The second form: the ending over the parts that still validate."""
+    store = OrmJobStore(crypto)
+    j = store.create(mid_pull(patient, device, fhir_source))
+    body = dict(PatientAccessJob.objects.get(id=j.id).body)
+    body["outcomes"] = [{"label": "Labs", "status": "no such status"}]
+    PatientAccessJob.objects.filter(id=j.id).update(body=body)
+    store.fail_unloaded(leased(store, j.id), "stopped after 3 runs that failed unexpectedly", FailureCause.JHE)
+    assert_erased(PatientAccessJob.objects.get(id=j.id))
+    assert store.get(j.id).source.ehr_patient_id is None
+
+
+def test_a_crash_capped_pull_that_no_longer_reads_as_a_job_at_all_is_erased_by_name(
+    crypto, patient, device, fhir_source
+):
+    """The last resort: nothing validates, so the fields an ended pull does not keep are removed
+    from the raw body by name."""
+    store = OrmJobStore(crypto)
+    j = store.create(mid_pull(patient, device, fhir_source))
+    body = dict(PatientAccessJob.objects.get(id=j.id).body)
+    body["participant"] = "not a participant any more"
+    PatientAccessJob.objects.filter(id=j.id).update(body=body)
+    store.fail_unloaded(leased(store, j.id), "stopped after 3 runs that failed unexpectedly", FailureCause.JHE)
+    row = PatientAccessJob.objects.get(id=j.id)
+    assert_erased(row)
+    assert "documents" not in row.body and row.body["source"]["ehr_patient_id"] is None
+    assert row.body["source"]["brand_name"] == j.source.brand_name and row.body["status"] == "failed"
+
+
+# --- a key that was rotated out ------------------------------------------------------------
+
+
+@pytest.fixture
+def rotated_out():
+    """A process whose key list no longer has the key the rows were written with."""
+    return Crypto([Fernet.generate_key().decode()])
+
+
+def test_the_patients_list_does_not_need_the_encryption_keys(crypto, rotated_out, patient, device, fhir_source):
+    """The list reads no credentials, so a pull whose key was dropped is listed, not a 500."""
+    j = OrmJobStore(crypto).create(pull(patient, device, fhir_source))
+    listed = OrmJobStore(rotated_out).for_patient(patient.id)
+    assert [x.id for x in listed] == [j.id] and listed[0].credentials.ehr_access_token is None
+    assert listed[0].updated_at == PatientAccessJob.objects.get(id=j.id).updated_at
+
+
+def test_a_pull_whose_credentials_no_longer_decrypt_is_unreadable_with_a_cause(
+    crypto, rotated_out, patient, device, fhir_source
+):
+    j = OrmJobStore(crypto).create(pull(patient, device, fhir_source))
+    with pytest.raises(JobUnreadable, match="PATIENT_ACCESS_ENCRYPTION_KEYS") as e:
+        OrmJobStore(rotated_out).get(j.id)
+    assert e.value.cause is FailureCause.CONFIGURATION
+
+
+def test_the_runner_ends_an_unreadable_pull_at_once_as_a_configuration_failure(
+    crypto, rotated_out, patient, device, fhir_source
+):
+    """Not three crashes and "failed unexpectedly": one run, a cause an operator can act on,
+    and the row erased like any ended pull."""
+    j = OrmJobStore(crypto).create(mid_pull(patient, device, fhir_source))
+    store = OrmJobStore(rotated_out)
+    assert JobRunner(store, lambda lease: RunOutcome(job=store.get(lease.job_id)), worker=lambda: "w").run(j.id)
+    row = PatientAccessJob.objects.get(id=j.id)
+    assert row.status == "failed" and row.failure_cause == "configuration" and row.crashes == 0
+    assert row.lease_owner is None and "PATIENT_ACCESS_ENCRYPTION_KEYS" in row.body["failure"]
+    assert row.body["failure_kind"] == FailureKind.CONTACT_STUDY.value
+    assert_erased(row)
+    assert [x.status for x in store.for_patient(patient.id)] == [JobStatus.FAILED]
 
 
 def test_a_patients_pulls_narrow_by_data_source_before_the_limit(crypto, patient, device, fhir_source):

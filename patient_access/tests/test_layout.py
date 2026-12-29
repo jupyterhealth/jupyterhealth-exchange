@@ -2,7 +2,7 @@
 
 import pytest
 
-from patient_access.destinations.layout import LayoutError, TemplateLayout
+from patient_access.destinations.layout import ATTRS_FIELDS, SOURCE_FIELDS, LayoutError, TemplateLayout
 
 from .helpers import job
 
@@ -71,7 +71,27 @@ def test_the_traversal_that_reached_the_environment_is_refused():
 
 
 def test_a_field_the_job_lacks_fails_at_render():
+    j = job()
+    j.source = j.source.model_copy(update={"facility_id": None})
     with pytest.raises(LayoutError, match="not available"):
-        TemplateLayout("{attrs.study}").render(job())
-    with pytest.raises(LayoutError, match="not available"):
-        TemplateLayout("{attrs.study_ids}").render(job())  # a list is not a path segment
+        TemplateLayout("{source.facility_id}").render(j)
+
+
+def test_the_hospitals_patient_id_is_not_a_field_a_key_may_name():
+    """An object key is written to access logs, inventories and event notifications."""
+    assert job().source.ehr_patient_id == "p1"
+    with pytest.raises(LayoutError, match="unknown"):
+        TemplateLayout("{source.ehr_patient_id}")
+    assert "ehr_patient_id" not in SOURCE_FIELDS
+
+
+@pytest.mark.parametrize("name", ["study", "study_ids", "ehr_patient_id", "ref"])
+def test_attrs_are_a_fixed_list_and_anything_else_is_refused_when_the_layout_is_saved(name):
+    with pytest.raises(LayoutError, match="unknown"):
+        TemplateLayout(f"{{attrs.{name}}}")
+
+
+def test_every_listed_attr_renders():
+    assert ATTRS_FIELDS == {"patient_id", "data_source_id", "fhir_source_id", "fhir_source_uri"}
+    for name in ATTRS_FIELDS:
+        TemplateLayout(f"{{attrs.{name}}}").render(job())

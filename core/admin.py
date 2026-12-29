@@ -341,11 +341,11 @@ class EhrBrandLocationAdmin(admin.ModelAdmin):
 
 
 # --- USCDI Patient Access: read-only pages, so an operator can see a pull's state and failures
-# without the database. Rows are read through the engine's job model, not as raw JSON, so the pages
-# show what the code means. A running pull cannot be deleted (its worker would lose it mid-pull),
-# and sign-in attempts are listed without their `state`, which is a live single-use secret until
-# the callback spends it: no column, no change page and no bulk actions, since each of those would
-# put it in the HTML.
+# without the database. A pull is read through the engine's job model and shown as chosen fields,
+# never as its raw JSON: while it runs, the row's body holds the hospital's patient id and the
+# list of documents, which no page shows. A running pull cannot be deleted from its own page or
+# list (its worker would lose it mid-pull); deleting its patient is not held up by it. A sign-in
+# attempt's page has nothing secret to show: the table keeps the OAuth state's hash, not the state.
 
 
 class _PatientAccessReadOnly(admin.ModelAdmin):
@@ -373,14 +373,39 @@ class PatientAccessJobAdmin(_PatientAccessReadOnly):
     list_display = ("id", "status", "failure_cause", "patient", "brand", "deliveries", "created_at", "finished_at")
     list_filter = ("status", "failure_cause")
     search_fields = ("id", "patient__id")
-    exclude = ("credentials_enc",)
-    readonly_fields = ("failure",)
+    # The page's fields, named one by one: `body` and `credentials_enc` are never among them.
+    fields = (
+        "id",
+        "status",
+        "patient",
+        "brand",
+        "fhir_source",
+        "data_source",
+        "deliveries",
+        "failure_cause",
+        "failure",
+        "counts",
+        "timings",
+        "created_at",
+        "updated_at",
+        "finished_at",
+        "retry_at",
+        "lease_owner",
+        "lease_expires_at",
+        "crashes",
+    )
+    readonly_fields = ("brand", "deliveries", "failure", "counts", "timings", "updated_at")
 
-    def has_delete_permission(self, request, obj=None):
-        """Django's own permission check, narrowed: never a pull that is still running."""
+    def get_deleted_objects(self, objs, request):
+        """Deleting pulls themselves, from a pull's page or the list's bulk action: refused for
+        one that is still running, as a protected object. A cascade does not come through here
+        (a patient's deletion is collected by the patient's admin), so a running pull never
+        blocks deleting its patient; its worker stops when the row is gone."""
         from patient_access.core.models import JobStatus
 
-        return super().has_delete_permission(request, obj) and (obj is None or JobStatus(obj.status).terminal)
+        deleted, counts, perms_needed, protected = super().get_deleted_objects(objs, request)
+        running = [f"{obj}: still running" for obj in objs if not JobStatus(obj.status).terminal]
+        return deleted, counts, perms_needed, [*protected, *running]
 
     @admin.display(description="health system")
     def brand(self, obj):
@@ -401,11 +426,30 @@ class PatientAccessJobAdmin(_PatientAccessReadOnly):
             return ""
         return f"{job.failure} [{job.failure_kind.value}]" if job.failure_kind else job.failure
 
+    @admin.display(description="counts")
+    def counts(self, obj):
+        """Per record type, and the documents as totals: never a record's or a document's id."""
+        job = _pull(obj)
+        if job is None:
+            return ""
+        types = [f"{o.label}: {o.count} ({o.status.value})" for o in job.outcomes]
+        documents = job.documents
+        stored = documents.summary.stored if documents.summary else len(documents.stored)
+        size = documents.summary.bytes if documents.summary else documents.bytes
+        return "; ".join([*types, f"documents: {stored} stored, {size} bytes ({documents.status.value})"])
+
+    @admin.display(description="timings")
+    def timings(self, obj):
+        job = _pull(obj)
+        if job is None:
+            return ""
+        fetch = sum(o.seconds for o in job.outcomes) + job.documents.seconds
+        return f"{job.runs} run(s); fetch {fetch:.0f} s"
+
 
 @admin.register(PatientAccessAuthAttempt)
 class PatientAccessAuthAttemptAdmin(_PatientAccessReadOnly):
-    list_display = ("patient", "created_at", "expires_at", "used_at")
-    list_display_links = None  # no change page: its URL would carry the state
-    actions = None  # no bulk-action checkboxes: their values are the rows' keys, the states
+    list_display = ("id", "patient", "created_at", "expires_at", "used_at")
     search_fields = ("patient__id",)
-    exclude = ("code_verifier_enc", "state")
+    fields = ("patient", "created_at", "expires_at", "used_at")
+    readonly_fields = ("created_at",)

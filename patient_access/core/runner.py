@@ -7,6 +7,13 @@ expires within `lease`, and the next sweep resumes the job by phase. Graceful ex
 at once (`release_all`, registered with atexit by JHE). Workers share nothing but the row, so the
 lease is the only coordination; `lease.py` says how writes are fenced by it.
 
+The fetched files are on the disk of the process that fetched them, so that process also runs
+the delivery retries: when a run ends with a delivery due another attempt, the runner keeps the
+lease and waits for it (`_hold`), in the web thread and in the sweep alike. A job handed to a
+different worker instead (this process died or shut down) finds no files there and fetches again
+while the hospital's token lives. The wait for settings that cannot be used is open-ended and is
+not held: that job is released and the sweep comes back to it.
+
 A run that raises out of the pipeline is a crash. Crashes are counted on the row, and a job that
 crashes `MAX_CRASHES` times is ended, so one broken job can never block the others: a sweep also
 visits each runnable job at most once.
@@ -19,21 +26,32 @@ import socket
 import threading
 import time
 from collections.abc import Callable
-from datetime import timedelta
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor
+from concurrent.futures import wait as futures_wait
+from datetime import UTC, datetime, timedelta
 
-from .interfaces import AuthAttemptStore, JobStore, Spool
+from .interfaces import AuthAttemptStore, JobGone, JobStore, JobUnreadable, Spool
 from .lease import Lease, LeaseLost
-from .log import lease_log, log_failure
-from .models import Job, JobId
+from .log import lease_log, log, log_failure
+from .models import JobId, RunOutcome
+from .vocab import FailureCause
 
 DEFAULT_LEASE = timedelta(seconds=60)
-SPOOL_MAX_AGE = timedelta(hours=6)  # an unreferenced working directory this old is deleted by the sweep
+SPOOL_MAX_AGE = timedelta(hours=6)  # an unreferenced working directory this old is deleted
 ATTEMPT_MAX_AGE = timedelta(days=1)  # expired auth attempts are deleted after this
 MAX_CRASHES = 3  # runs that raised out of the pipeline before the job is ended
+HOLD_CHECK = timedelta(seconds=1)  # how often a job held for a delivery retry checks its lease
+SWEEP_WORKERS = 4  # jobs one sweep runs at once
+SWEEP_POLL = timedelta(seconds=10)  # how often a sweep that is still running looks for newly due jobs
+CLEAN_EVERY = timedelta(hours=1)  # the web process's timer for deleting unreferenced working directories
 
 
 def worker_id() -> str:
     return f"{socket.gethostname()}:{os.getpid()}:{threading.get_ident()}"
+
+
+def utcnow() -> datetime:
+    return datetime.now(UTC)
 
 
 LAPSE_MARGIN = 1 / 6  # of the lease: a worker gives up this much before the database would
@@ -90,7 +108,7 @@ class _Heartbeat:
                     continue
                 wait = seconds / 3
                 if not held:
-                    log.warning("lease taken by another worker; stopping")
+                    log.warning("lease no longer held (another worker has the job, or it was deleted); stopping")
                     lease.cancel()
                     return
                 renewed_at = monotonic()
@@ -110,30 +128,45 @@ class JobRunner:
     def __init__(
         self,
         jobs: JobStore,
-        run_job: Callable[[Lease], Job],
+        run_job: Callable[[Lease], RunOutcome],
         lease: timedelta = DEFAULT_LEASE,
         on_thread_exit: Callable[[], None] = lambda: None,
         worker: Callable[[], str] = worker_id,
+        clock: Callable[[], datetime] = utcnow,
+        wait: Callable[[float], bool] | None = None,
     ) -> None:
         """`on_thread_exit`: cleanup for a thread the runner started (Django: close the thread's
-        database connection)."""
+        database connection). `clock` and `wait` are for the hold between delivery attempts:
+        `wait(seconds)` sleeps and returns True when the process is shutting down."""
         self.jobs = jobs
         self.run_job = run_job
         self.lease = lease
         self.on_thread_exit = on_thread_exit
         self.worker = worker
-        self._active: dict[JobId, str] = {}
+        self.clock = clock
+        self._active: dict[JobId, Lease] = {}
         self._lock = threading.Lock()
+        self._shutdown = threading.Event()
+        self._wait = wait or self._shutdown.wait
 
     def _run_leased(self, lease: Lease) -> None:
         log = lease_log(lease.job_id)
         with self._lock:
-            self._active[lease.job_id] = lease.worker
+            self._active[lease.job_id] = lease
         try:
             with _Heartbeat(self.jobs, lease, self.lease, self.on_thread_exit):
-                self.run_job(lease)
+                while (due := self.run_job(lease).delivery_retry_at) is not None:
+                    log.info("a delivery failed; keeping the job and its files until the retry")
+                    if not self._hold(lease, due):
+                        log.info("stopped waiting for the delivery retry; the sweep takes the job from here")
+                        break
         except LeaseLost:
             log.warning("lease lost while running; another worker has the job")
+        except JobGone:
+            log.warning("the pull was deleted while it ran; stopped")
+        except JobUnreadable as e:
+            log.error("the job cannot be loaded (%s); ending it", e.cause.value)
+            self._end(lease, str(e), e.cause)
         except Exception as e:  # noqa: BLE001 - a crash: counted, and the job ended after MAX_CRASHES
             log_failure(log, "run failed", e)
             self._count_crash(lease)
@@ -142,12 +175,33 @@ class JobRunner:
                 self._active.pop(lease.job_id, None)
             self.jobs.release(lease.job_id, lease.worker)
 
+    def _hold(self, lease: Lease, until: datetime) -> bool:
+        """Keep the job between two delivery attempts: the lease stays (the heartbeat renews it)
+        and so do the fetched files, which only this process's disk has. True when `until` came
+        and the retry should run here; False when the lease was cancelled or the process is
+        shutting down first."""
+        while (remaining := (until - self.clock()).total_seconds()) > 0:
+            if lease.cancelled or self._wait(min(remaining, HOLD_CHECK.total_seconds())):
+                return False
+        return not (lease.cancelled or self._shutdown.is_set())
+
+    def _end(self, lease: Lease, failure: str, cause: FailureCause) -> None:
+        log = lease_log(lease.job_id)
+        try:
+            self.jobs.fail_unloaded(lease, failure, cause)
+        except LeaseLost:
+            log.warning("lease lost before the job could be ended")
+        except Exception as e:  # noqa: BLE001 - the next sweep finds it again
+            log_failure(log, "the job could not be ended", e)
+
     def _count_crash(self, lease: Lease) -> None:
         log = lease_log(lease.job_id)
         try:
             crashes = self.jobs.record_crash(lease)
             if crashes >= MAX_CRASHES:
-                self.jobs.fail_crashed(lease, f"stopped after {crashes} runs that failed unexpectedly")
+                self.jobs.fail_unloaded(
+                    lease, f"stopped after {crashes} runs that failed unexpectedly", FailureCause.JHE
+                )
                 log.error("ended after %d crashes", crashes)
         except LeaseLost:
             log.warning("lease lost before the crash was recorded")
@@ -163,32 +217,49 @@ class JobRunner:
         self._run_leased(Lease(job_id=job_id, worker=worker))
         return True
 
-    def run_next(self, exclude: frozenset[JobId] = frozenset()) -> JobId | None:
-        worker = self.worker()
-        job_id = self.jobs.claim_next(worker, self.lease, exclude)
-        if job_id is not None:
-            self._run_leased(Lease(job_id=job_id, worker=worker))
-        return job_id
+    def _run_in_pool(self, lease: Lease) -> None:
+        try:
+            self._run_leased(lease)
+        except Exception as e:  # noqa: BLE001 - nothing reads a pool thread's exception
+            log_failure(lease_log(lease.job_id), "run could not be closed out", e)
+        finally:
+            self.on_thread_exit()
 
-    def drain(self) -> int:
-        """Run every runnable job once, one after another. Returns how many ran. A job that stays
-        runnable (it failed, or is waiting on something) is not visited again in this sweep, so
-        it can never hold up the jobs behind it."""
+    def drain(self, workers: int = SWEEP_WORKERS, poll: timedelta = SWEEP_POLL) -> int:
+        """Run every runnable job, up to `workers` at once, each in a thread of its own. While
+        any is still running (a job held for a delivery retry keeps its slot for minutes), look
+        every `poll` for jobs that have become runnable and put them in the free slots. Returns
+        how many ran. A job is visited at most once, so one that stays runnable (it failed, or
+        is waiting on something) can never hold up the jobs behind it."""
+        worker = self.worker()
         seen: frozenset[JobId] = frozenset()
-        while (job_id := self.run_next(seen)) is not None:
-            seen |= {job_id}
-        return len(seen)
+        running: set[Future[None]] = set()
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pa-sweep") as pool:
+            while True:
+                running = {f for f in running if not f.done()}
+                while len(running) < workers and not self._shutdown.is_set():
+                    job_id = self.jobs.claim_next(worker, self.lease, seen)
+                    if job_id is None:
+                        break
+                    seen |= {job_id}
+                    running.add(pool.submit(self._run_in_pool, Lease(job_id=job_id, worker=worker)))
+                if not running:
+                    return len(seen)
+                futures_wait(running, timeout=poll.total_seconds(), return_when=FIRST_COMPLETED)
 
     def release_all(self) -> None:
-        """Release every lease this process holds: for graceful shutdown."""
+        """For graceful shutdown: end every hold, stop every running job at its next step, and
+        release every lease this process holds, so another worker can take the jobs at once."""
+        self._shutdown.set()
         with self._lock:
-            active = dict(self._active)
+            active = list(self._active.values())
             self._active.clear()
-        for job_id, worker in active.items():
+        for lease in active:
+            lease.cancel()
             try:
-                self.jobs.release(job_id, worker)
+                self.jobs.release(lease.job_id, lease.worker)
             except Exception as e:  # noqa: BLE001 - best effort at shutdown
-                log_failure(lease_log(job_id), "lease release at exit failed", e)
+                log_failure(lease_log(lease.job_id), "lease release at exit failed", e)
 
 
 def sweep(
@@ -202,3 +273,55 @@ def sweep(
     gone = spool.sweep(jobs.live_spool_refs(), spool_max_age)
     swept = attempts.sweep(attempt_max_age) if attempts is not None else 0
     return gone, swept
+
+
+class SpoolCleaner:
+    """Deletes this process's working directories that no live job refers to. A directory is on
+    the disk of the process that fetched into it, so every process that runs pulls cleans its
+    own: the sweep command each time it runs, the web process after each pull and on a timer
+    (a directory left by a pull another worker finished is found only by age)."""
+
+    def __init__(
+        self,
+        jobs: JobStore,
+        spool: Spool,
+        max_age: timedelta = SPOOL_MAX_AGE,
+        every: timedelta = CLEAN_EVERY,
+        on_thread_exit: Callable[[], None] = lambda: None,
+    ) -> None:
+        self.jobs = jobs
+        self.spool = spool
+        self.max_age = max_age
+        self.every = every
+        self.on_thread_exit = on_thread_exit
+        self._lock = threading.Lock()
+        self._started = False
+        self._stop = threading.Event()
+
+    def clean(self) -> list[str]:
+        """Delete what no live job refers to. Never raises: cleanup must not fail a pull."""
+        try:
+            gone = self.spool.sweep(self.jobs.live_spool_refs(), self.max_age)
+        except Exception as e:  # noqa: BLE001 - tried again after the next pull, or by the timer
+            log_failure(log, "working directory cleanup failed", e)
+            return []
+        if gone:
+            log.info("deleted %d unreferenced working director(ies)", len(gone))
+        return gone
+
+    def start(self) -> None:
+        """Start the timer, once. For the first pull, not for startup: building the runner
+        starts no thread and touches no database."""
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+        threading.Thread(target=self._loop, name="pa-spool-cleaner", daemon=True).start()
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.every.total_seconds()):
+            self.clean()
+            self.on_thread_exit()
+
+    def stop(self) -> None:
+        self._stop.set()

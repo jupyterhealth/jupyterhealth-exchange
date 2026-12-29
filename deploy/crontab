@@ -9,8 +9,10 @@
 */15 * * * * cd /code && python manage.py ow_poll
 
 # USCDI Patient Access (the server-side EHR pull): the sweep. Pulls normally run in a thread of
-# the web process; this resumes any a restart, deploy or crash dropped (its lease lapses within
-# a minute), retries failed deliveries, and deletes orphaned working directories. Exits at once
-# when the pull is off or idle. An install without this sweep never resumes a dropped
-# pull and never retries a failed delivery.
+# the web process, which also runs their delivery retries; this resumes any a restart, deploy or
+# crash dropped (its lease lapses within a minute) and deletes this container's orphaned working
+# directories. Exits at once when the pull is off or idle; while it has pulls running (up to six
+# minutes for one whose delivery keeps failing) it keeps taking the ones that come due, and
+# supercronic starts no second sweep meanwhile. An install without this sweep never resumes a
+# dropped pull.
 * * * * * cd /code && python manage.py patient_access_run_jobs

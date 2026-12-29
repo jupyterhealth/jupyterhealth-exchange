@@ -19,7 +19,9 @@ from core.models import (
     EhrVendor,
     FhirAuxResource,
     FhirSource,
+    JheSetting,
     JheUser,
+    PatientAccessJob,
     PatientIdentifier,
     Study,
     StudyDataSource,
@@ -32,9 +34,11 @@ from core.patient_access.consent import consenting_study_ids, require_consent
 from core.patient_access.services import IdentifierConflict, attach_patient_identifier, pull_participant
 from core.patient_access.wiring import get_module
 from patient_access.core.interfaces import ConsentWithdrawn, DeliveryFailed
+from patient_access.core.lease import Lease
 from patient_access.core.models import Delivery, DeliveryStatus, JobStatus
+from patient_access.core.pipeline import MAX_DELIVERY_ATTEMPTS, run_job
 from patient_access.core.vocab import BackendName, FailureCause, TypeChoice
-from patient_access.testing.memory import MemorySpoolHandle
+from patient_access.testing.memory import MemoryBackend, MemorySpoolHandle
 from patient_access.tests.helpers import ISS, Clock, job, participant
 
 pytestmark = pytest.mark.django_db
@@ -282,3 +286,127 @@ def test_a_pull_runs_through_the_wiring_into_jhes_store(patient, device, fhir_so
     assert done.credentials.ehr_access_token is None and done.source.ehr_patient_id is None
     assert FhirAuxResource.objects.filter(fhir_source=fhir_source).count() == 2
     assert not list(tmp_path.iterdir())  # the working directory is gone
+
+
+# --- a FhirSource deleted while the pull runs ------------------------------------------------
+
+
+@pytest.fixture
+def ehr():
+    with responses.RequestsMock(assert_all_requests_are_fired=False) as rsps:
+        rsps.add(responses.GET, f"{ISS}/Patient/p1", json={"resourceType": "Patient", "id": "p1"})
+        rsps.add(responses.GET, f"{ISS}/Observation", json={"resourceType": "Bundle"})
+        yield rsps
+
+
+@pytest.fixture
+def module(tmp_path):
+    cache.clear()
+    EhrVendor.objects.create(name="Example Vendor", ehr_client_id="cid")  # the test job's vendor
+    with override_settings(
+        PATIENT_ACCESS_ENABLED=True, PATIENT_ACCESS_ENCRYPTION_KEYS=[TEST_KEY], PATIENT_ACCESS_WORKING_DIR=str(tmp_path)
+    ):
+        yield get_module()
+    cache.clear()
+
+
+def switch(key, value):
+    """Save a JheSetting row as an operator would, and drop the cached value."""
+    setting = JheSetting.objects.filter(key=f"patient_access.{key}").first() or JheSetting(key=f"patient_access.{key}")
+    setting.set_value("bool" if isinstance(value, bool) else "string", value)
+    setting.save()
+    cache.clear()
+
+
+@pytest.mark.parametrize("status", [JobStatus.FETCHING, JobStatus.RETRYING])
+def test_a_fhir_source_deleted_mid_pull_ends_the_pull_as_a_configuration_failure_not_a_crash(
+    module, ehr, patient, device, fhir_source, consented, status
+):
+    """The pull keeps saving after the delete (the row's foreign key is nulled and left alone),
+    reaches delivery, and JHE's store says what is wrong: there is nothing to record it under."""
+    j = module.jobs.create(
+        pull(patient, device, fhir_source, status=status, token_expires_at=timezone.now() + timedelta(hours=1))
+    )
+    assert module.jobs.claim(j.id, "w", timedelta(minutes=10))
+    lease = Lease(job_id=j.id, worker="w")
+    fhir_source.delete()
+    for _ in range(MAX_DELIVERY_ATTEMPTS):
+        outcome = run_job(lease, module.deps)
+    ended = outcome.job
+    assert ended.status is JobStatus.FAILED and ended.failure_cause is FailureCause.CONFIGURATION
+    assert ended.delivery(BackendName.JHE).attempts == MAX_DELIVERY_ATTEMPTS
+    row = PatientAccessJob.objects.get(id=j.id)
+    assert row.crashes == 0 and row.fhir_source_id is None and row.failure_cause == "configuration"
+
+
+# --- the S3 settings follow the pull's deliveries, not today's switch ------------------------
+
+
+@pytest.fixture
+def s3(monkeypatch):
+    """JHE's wiring with the S3 backend replaced by one that keeps what it is given and fails
+    its first delivery. It records the settings each attempt was built with."""
+    built = []
+    state = {"fail": 1}
+
+    def backend(s3_settings, bundle, clock):
+        built.append(s3_settings)
+        fail, state["fail"] = state["fail"], 0
+        return MemoryBackend(BackendName.S3, fail_times=fail, s3=s3_settings, bundle=bundle, clock=clock)
+
+    monkeypatch.setattr("core.patient_access.wiring.S3Backend", backend)
+    return built
+
+
+def test_a_pull_that_recorded_s3_still_delivers_there_after_s3_is_switched_off(
+    module, ehr, s3, patient, device, fhir_source, consented
+):
+    """The switch decides what a new pull gets. This one started with both backends on, its S3
+    delivery failed once, and the operator switched S3 off before the retry."""
+    switch("s3.enabled", True)
+    switch("s3.bucket", "study-ehr-pulls")
+    both = [Delivery(backend=BackendName.JHE), Delivery(backend=BackendName.S3)]
+    j = module.jobs.create(
+        pull(patient, device, fhir_source, deliveries=both, token_expires_at=timezone.now() + timedelta(hours=1))
+    )
+    assert module.jobs.claim(j.id, "w", timedelta(minutes=10))
+    lease = Lease(job_id=j.id, worker="w")
+    first = run_job(lease, module.deps)
+    assert first.job.status is JobStatus.RETRYING and first.delivery_retry_at is not None
+    assert first.job.delivery(BackendName.JHE).status is DeliveryStatus.DONE
+
+    switch("s3.enabled", False)
+    done = run_job(lease, module.deps).job
+    assert done.status is JobStatus.DONE, done.failure
+    assert done.delivery(BackendName.S3).status is DeliveryStatus.DONE and done.delivery(BackendName.S3).attempts == 2
+    assert [built.bucket for built in s3] == ["study-ehr-pulls", "study-ehr-pulls"]
+
+
+def test_s3_switched_on_without_a_bucket_does_not_stall_a_pull_that_only_delivers_to_jhe(
+    module, ehr, s3, patient, device, fhir_source, consented
+):
+    switch("s3.enabled", True)  # and no bucket
+    j = module.jobs.create(pull(patient, device, fhir_source, token_expires_at=timezone.now() + timedelta(hours=1)))
+    assert module.runner.run(j.id)
+    done = module.jobs.get(j.id)
+    assert done.status is JobStatus.DONE, done.failure
+    assert s3 == []  # the S3 rows were never read for it
+
+
+def test_s3_rows_that_cannot_be_used_fail_only_the_s3_delivery_of_a_pull_that_has_one(
+    module, ehr, s3, patient, device, fhir_source, consented
+):
+    """No bucket: the S3 delivery's attempt fails as a configuration failure and is counted,
+    while the same pull's delivery to JHE goes through."""
+    both = [Delivery(backend=BackendName.JHE), Delivery(backend=BackendName.S3)]
+    j = module.jobs.create(
+        pull(patient, device, fhir_source, deliveries=both, token_expires_at=timezone.now() + timedelta(hours=1))
+    )
+    assert module.jobs.claim(j.id, "w", timedelta(minutes=10))
+    outcome = run_job(Lease(job_id=j.id, worker="w"), module.deps)
+    held = outcome.job
+    assert held.status is JobStatus.RETRYING and held.failure_cause is FailureCause.CONFIGURATION
+    assert held.delivery(BackendName.JHE).status is DeliveryStatus.DONE
+    failed = held.delivery(BackendName.S3)
+    assert failed.status is DeliveryStatus.RETRYING and failed.attempts == 1
+    assert failed.failure_cause is FailureCause.CONFIGURATION and s3 == []

@@ -111,8 +111,8 @@ def s3_settings(**s3: object) -> S3Settings:
     return S3Settings.model_validate({"bucket": "pulls"} | s3)
 
 
-def settings(backends: tuple[BackendName, ...] = (BackendName.S3,), **s3: object) -> PatientAccessSettings:
-    return PatientAccessSettings(backends=backends, s3=s3_settings(**s3))
+def settings() -> PatientAccessSettings:
+    return PatientAccessSettings()
 
 
 def bundle_of(**resource: object) -> dict[str, object]:

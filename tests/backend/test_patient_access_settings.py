@@ -7,7 +7,13 @@ from django.core.exceptions import ValidationError
 from pydantic import ValidationError as PydanticValidationError
 
 from core.models import JheSetting
-from core.patient_access.settings import PREFIX, SPECS, enabled_backends, read_patient_access_settings
+from core.patient_access.settings import (
+    PREFIX,
+    SPECS,
+    enabled_backends,
+    read_patient_access_settings,
+    read_s3_settings,
+)
 from core.services.jhe_settings import registered_settings
 from patient_access.core.settings import DEFAULT_LAYOUT, DocumentCaps
 from patient_access.core.vocab import BackendName
@@ -39,24 +45,40 @@ def test_every_key_is_registered_with_the_registry():
 
 
 def test_with_no_rows_jhes_own_store_is_the_one_backend():
+    assert enabled_backends() == (BackendName.JHE,)
     settings = read_patient_access_settings()
-    assert settings.backends == (BackendName.JHE,) and settings.s3 is None
     assert settings.documents == DocumentCaps()
     assert settings.bundle.host_name == "jupyterhealth-exchange" and settings.bundle.host_version
 
 
-def test_turning_s3_on_needs_a_bucket_and_then_reads_every_s3_row():
+def test_the_s3_rows_need_a_bucket_and_are_read_for_a_delivery_to_s3():
     saved("s3.enabled", "bool", True)
+    assert enabled_backends() == (BackendName.JHE, BackendName.S3)
     with pytest.raises(ValueError, match="s3.bucket is not set"):
-        read_patient_access_settings()
+        read_s3_settings()
     saved("s3.bucket", "string", "study-ehr-pulls")
     saved("s3.region", "string", "us-east-1")
     saved("s3.layout", "string", "{attrs.patient_id}/{source.id}")
     saved("documents.max_count", "int", 5)
-    settings = read_patient_access_settings()
-    assert settings.backends == (BackendName.JHE, BackendName.S3)
-    assert settings.s3.bucket == "study-ehr-pulls" and settings.s3.region == "us-east-1"
-    assert settings.s3.layout == "{attrs.patient_id}/{source.id}" and settings.documents.max_count == 5
+    s3 = read_s3_settings()
+    assert s3.bucket == "study-ehr-pulls" and s3.region == "us-east-1"
+    assert s3.layout == "{attrs.patient_id}/{source.id}"
+    assert read_patient_access_settings().documents.max_count == 5
+
+
+def test_s3_switched_on_without_a_bucket_does_not_touch_what_every_pull_reads():
+    """The settings a worker reads at the start of an attempt do not include the S3 rows, so
+    a pull that does not deliver to S3 is not held up by them."""
+    saved("s3.enabled", "bool", True)
+    assert read_patient_access_settings().documents == DocumentCaps()
+
+
+def test_the_s3_rows_are_read_whatever_the_switch_says():
+    """A pull that recorded S3 when it started still delivers there after the switch goes off."""
+    saved("s3.bucket", "string", "study-ehr-pulls")
+    saved("s3.enabled", "bool", False)
+    assert enabled_backends() == (BackendName.JHE,)
+    assert read_s3_settings().bucket == "study-ehr-pulls"
 
 
 def test_a_bucket_only_install_turns_jhes_store_off():
@@ -64,21 +86,21 @@ def test_a_bucket_only_install_turns_jhes_store_off():
     saved("s3.enabled", "bool", True)
     saved("s3.bucket", "string", "study-ehr-pulls")
     assert enabled_backends() == (BackendName.S3,)
-    assert read_patient_access_settings().backends == (BackendName.S3,)
 
 
-def test_no_backend_at_all_is_refused_as_a_configuration():
+def test_every_backend_switched_off_gives_a_new_pull_none_and_stalls_no_running_one():
     saved("jhe.enabled", "bool", False)
-    with pytest.raises(ValueError, match="no storage backend is enabled"):
-        read_patient_access_settings()
+    assert enabled_backends() == ()
+    assert read_patient_access_settings().documents == DocumentCaps()
 
 
-def test_a_rule_across_keys_is_refused_when_read():
+def test_a_rule_across_keys_is_refused_when_the_s3_rows_are_read():
     saved("s3.enabled", "bool", True)
     saved("s3.bucket", "string", "study-ehr-pulls")
     saved("s3.access_key_id", "string", "AKIAEXAMPLE")  # without its secret
     with pytest.raises(PydanticValidationError, match="both the access key id and the secret"):
-        read_patient_access_settings()
+        read_s3_settings()
+    read_patient_access_settings()  # and only there
 
 
 @pytest.mark.parametrize(
@@ -89,6 +111,7 @@ def test_a_rule_across_keys_is_refused_when_read():
         ("s3.region", "string", "Mars!"),
         ("s3.layout", "string", "{job.__init__.__globals__}"),
         ("s3.layout", "string", "{attrs.study}"),
+        ("s3.layout", "string", "{source.ehr_patient_id}"),  # the hospital's patient id, never in a key
         ("documents.max_count", "int", -1),
         ("documents.max_bytes_each", "int", 2**31 - 1 + 0),  # at the limit: fine, see below
         ("fhir.extension_base_url", "string", "http://not-https.example/"),

@@ -19,7 +19,8 @@ class Migration(migrations.Migration):
         migrations.CreateModel(
             name='PatientAccessAuthAttempt',
             fields=[
-                ('state', models.CharField(max_length=64, primary_key=True, serialize=False)),
+                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
+                ('state_sha256', models.CharField(max_length=64, unique=True)),
                 ('code_verifier_enc', models.TextField()),
                 ('body', models.JSONField()),
                 ('created_at', models.DateTimeField(auto_now_add=True)),

@@ -19,6 +19,7 @@ reference behaviour and what lets the engine's tests run without a database.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable, Iterator
 from datetime import timedelta
 from typing import Protocol
@@ -39,15 +40,23 @@ from .models import (
 from .vocab import BackendName, FailureCause
 
 
+def state_sha256(state: str) -> str:
+    """What a store keeps in place of the OAuth `state`: its SHA-256, in hex."""
+    return hashlib.sha256(state.encode()).hexdigest()
+
+
 class AuthAttemptStore(Protocol):
-    """Phase 3's pending authorizations, keyed by the OAuth `state`. Implementations encrypt the
-    PKCE verifier at rest."""
+    """Phase 3's pending authorizations, found by the OAuth `state`. The state is a live secret
+    until the callback spends it, so an implementation keeps only its SHA-256 (`state_sha256`),
+    never the value, and encrypts the PKCE verifier at rest."""
 
     def create(self, attempt: AuthAttempt) -> None: ...
 
     def consume(self, state: str) -> AuthAttempt:
         """The callback's single read. Marks the attempt used, so a replayed callback finds
-        nothing. Raises KeyError when the state is unknown, expired or already used."""
+        nothing, and returns it with the caller's `state` put back. Raises KeyError, without the
+        value, when the state is unknown, expired or already used, or when the attempt can no
+        longer be read (its verifier no longer decrypts): the patient starts again."""
         ...
 
     def sweep(self, older_than: timedelta) -> int:
@@ -66,12 +75,14 @@ class JobStore(Protocol):
         ...
 
     def get(self, job_id: JobId) -> Job:
-        """Raises KeyError."""
+        """Raises JobGone (a KeyError) when there is no such job, and JobUnreadable when the job
+        is there but can no longer be loaded."""
         ...
 
     def save(self, job: Job, lease: Lease) -> None:
         """Write the whole record back, credentials included (encrypted), only while `lease`'s
-        worker still owns the row. Raises LeaseLost otherwise."""
+        worker still owns the row. Raises LeaseLost otherwise, and JobGone when the row was
+        deleted."""
         ...
 
     def claim(self, job_id: JobId, worker: str, lease: timedelta) -> bool:
@@ -94,14 +105,30 @@ class JobStore(Protocol):
         columns, so it holds even when the job body cannot be loaded."""
         ...
 
-    def fail_crashed(self, lease: Lease, failure: str) -> None:
-        """End a job that keeps crashing: terminal with cause `jhe`, credentials cleared, without
-        loading the body (which may be what is broken). The sweep deletes its working directory."""
+    def fail_unloaded(self, lease: Lease, failure: str, cause: FailureCause) -> None:
+        """End a job that cannot be run (it keeps crashing, or it can no longer be loaded):
+        terminal with `cause`, erased as any ended pull is, without loading the job (which may be
+        what is broken). The sweep deletes its working directory."""
         ...
 
     def live_spool_refs(self) -> frozenset[str]:
         """Working directories of jobs that are not terminal: the ones the sweep must keep."""
         ...
+
+
+class JobGone(KeyError):
+    """The job's row no longer exists: it was deleted, with its patient or by an operator, while
+    a worker held it. The worker stops and deletes the job's working directory."""
+
+
+class JobUnreadable(Exception):
+    """The job is there but cannot be loaded, for a reason another run would not change (JHE:
+    its credentials no longer decrypt with any configured key). The runner ends the job with
+    `cause` and the message, which is fixed text for the operator."""
+
+    def __init__(self, cause: FailureCause, message: str) -> None:
+        super().__init__(message)
+        self.cause = cause
 
 
 class BlobWriter(Protocol):

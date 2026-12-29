@@ -22,13 +22,13 @@ def new_job_id() -> str:
 
 class PatientAccessAuthAttempt(models.Model):
     """One pending hospital sign-in, from the redirect to the return. Single use; purged a day
-    after it expires. The `state` is a live secret until the callback spends it, so it never
-    appears on an admin page."""
+    after it expires. The OAuth `state` is a live secret until the callback spends it, so the
+    table does not hold it: the row is found by the state's SHA-256, and has an ordinary id."""
 
-    state = models.CharField(primary_key=True, max_length=64)
+    state_sha256 = models.CharField(max_length=64, unique=True)  # hex; the state itself is not stored
     patient = models.ForeignKey("Patient", on_delete=models.CASCADE, related_name="patient_access_attempts")
     code_verifier_enc = models.TextField()  # the PKCE verifier, encrypted
-    body = models.JSONField()  # the AuthAttempt, minus the verifier
+    body = models.JSONField()  # the AuthAttempt, minus the verifier and the state
     created_at = models.DateTimeField(auto_now_add=True)
     expires_at = models.DateTimeField(db_index=True)
     used_at = models.DateTimeField(null=True, blank=True)

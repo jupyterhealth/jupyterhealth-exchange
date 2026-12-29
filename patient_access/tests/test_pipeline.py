@@ -10,11 +10,12 @@ import pytest
 import responses
 
 from patient_access.core.client import UrlPolicy
-from patient_access.core.interfaces import ConsentWithdrawn
+from patient_access.core.interfaces import ConsentWithdrawn, JobGone
 from patient_access.core.lease import Lease, LeaseLost
 from patient_access.core.models import Delivery, DeliveryStatus, JobStatus, OutcomeStatus, PendingUpload
 from patient_access.core.pipeline import MAX_DELIVERY_ATTEMPTS, RETRY_WAITS, Deps, run_job
 from patient_access.core.puller import plan_outcomes
+from patient_access.core.runner import JobRunner
 from patient_access.core.vocab import BackendName, FailureCause, FailureKind
 from patient_access.formatters.metadata import pull_metadata
 from patient_access.testing.memory import MemoryBackend, MemoryJobStore, MemorySpool
@@ -44,7 +45,7 @@ class World:
         self.clock = Clock()
         self.jobs = MemoryJobStore(self.clock)
         self.spool = MemorySpool()
-        self.settings = settings(backends=backends)
+        self.settings = settings()
         self.backends = {
             name: MemoryBackend(name, fail_times=(fail or {}).get(name, 0), clock=self.clock) for name in backends
         }
@@ -71,6 +72,9 @@ class World:
         return j.participant
 
     def run(self, worker="test"):
+        return self.run_outcome(worker).job
+
+    def run_outcome(self, worker="test"):
         return run_job(self.jobs.lease_for(self.job.id, worker), self.deps)
 
     def stored(self):
@@ -115,7 +119,7 @@ def test_a_terminal_job_is_not_run_again(ehr):
     w.run()
     calls = len(ehr.calls)
     assert not w.jobs.claim(w.job.id, "test", timedelta(minutes=1))  # never claimed again
-    assert run_job(Lease(job_id=w.job.id, worker="test"), w.deps).status is JobStatus.DONE
+    assert run_job(Lease(job_id=w.job.id, worker="test"), w.deps).job.status is JobStatus.DONE
     assert len(ehr.calls) == calls  # and a run handed one anyway does nothing
 
 
@@ -576,3 +580,121 @@ def test_nothing_the_hospital_wrote_reaches_a_log_line_or_the_row(caplog):
         assert marker not in engine_log and marker not in row
     # The bundle, which the site that holds the patient's data reads, does carry it.
     assert "MARKER-HOSPITAL-TEXT" in w.s3.objects[KEY].decode()
+
+
+# --- the runner keeps a job between delivery attempts ----------------------------------------
+
+
+def held_runner(w, **kwargs):
+    """A runner over the world's pipeline whose wait moves the world's clock instead of sleeping."""
+    return JobRunner(
+        w.jobs,
+        lambda lease: run_job(lease, w.deps),
+        lease=timedelta(hours=1),
+        worker=lambda: "web",
+        clock=w.clock,
+        wait=lambda seconds: w.clock.advance(seconds=seconds) or False,
+        **kwargs,
+    )
+
+
+def test_the_worker_that_fetched_retries_the_delivery_from_the_same_folder_without_the_ehr(ehr):
+    """The whole of a delivery retry in one worker: a failed delivery, the wait, the retry from
+    the files the first run fetched. Nothing is fetched twice."""
+    w = World(fail={BackendName.S3: 1})
+    opened = []
+    open_spool = w.spool.open
+    w.spool.open = lambda ref, key: opened.append(ref) or open_spool(ref, key)
+    assert held_runner(w).run(w.job.id)
+    done = w.stored()
+    assert done.status is JobStatus.DONE and done.runs == 2 and done.delivery(BackendName.S3).attempts == 2
+    assert opened == [w.job.id, w.job.id]  # the retry reopened the first run's folder
+    assert [c.request.url for c in ehr.calls].count(f"{ISS}/Patient/p1") == 1
+    assert len(w.s3.objects) == 1 and w.spool.handles == {}
+
+
+def test_a_delivery_that_keeps_failing_is_held_through_every_attempt_and_then_ends(ehr):
+    w = World(fail={BackendName.S3: MAX_DELIVERY_ATTEMPTS})
+    started = w.clock()
+    assert held_runner(w).run(w.job.id)
+    failed = w.stored()
+    assert failed.status is JobStatus.FAILED and failed.delivery(BackendName.S3).attempts == MAX_DELIVERY_ATTEMPTS
+    assert w.clock() - started == sum(RETRY_WAITS, timedelta())  # a minute, then five
+    assert [c.request.url for c in ehr.calls].count(f"{ISS}/Patient/p1") == 1  # one fetch
+
+
+def test_only_a_delivery_due_another_attempt_tells_the_runner_to_keep_the_job(ehr):
+    """A job already retrying whose settings then cannot be used waits too, with a retry time,
+    but that wait has no known end: the outcome does not ask the runner to hold it."""
+    w = World(fail={BackendName.S3: 2})
+    first = w.run_outcome()
+    assert first.job.status is JobStatus.RETRYING and first.delivery_retry_at == first.job.retry_at
+    assert first.delivery_retry_at == w.clock() + RETRY_WAITS[0]
+
+    def unusable():
+        raise ValueError("a row no pull can run with")
+
+    w.deps = dataclasses.replace(w.deps, settings_provider=unusable)
+    waiting = w.run_outcome()
+    assert waiting.job.status is JobStatus.RETRYING and waiting.job.retry_at is not None
+    assert waiting.delivery_retry_at is None
+
+
+# --- a pull deleted while it runs ------------------------------------------------------------
+
+
+def test_a_pull_deleted_mid_fetch_stops_and_deletes_its_own_folder():
+    """Its patient was deleted: the row is gone under the worker. It writes nothing more and
+    leaves no folder behind."""
+    w = World()
+
+    def deleted_under_it(request):
+        w.jobs.delete(w.job.id)
+        return (200, {}, json.dumps({"resourceType": "Patient", "id": "p1"}))
+
+    with responses.RequestsMock(assert_all_requests_are_fired=False) as rsps:
+        rsps.add_callback(responses.GET, f"{ISS}/Patient/p1", callback=deleted_under_it)
+        rsps.add(responses.GET, f"{ISS}/Observation", json={"resourceType": "Bundle"})
+        with pytest.raises(JobGone):
+            w.run()
+    assert w.spool.handles == {} and w.s3.objects == {}
+
+
+def test_a_pull_deleted_mid_fetch_is_not_a_crash_to_the_runner():
+    w = World()
+
+    def deleted_under_it(request):
+        w.jobs.delete(w.job.id)
+        return (200, {}, json.dumps({"resourceType": "Patient", "id": "p1"}))
+
+    with responses.RequestsMock(assert_all_requests_are_fired=False) as rsps:
+        rsps.add_callback(responses.GET, f"{ISS}/Patient/p1", callback=deleted_under_it)
+        rsps.add(responses.GET, f"{ISS}/Observation", json={"resourceType": "Bundle"})
+        assert held_runner(w).run(w.job.id)
+    assert w.jobs.crashes == {} and w.spool.handles == {}
+
+
+def test_a_lease_lost_because_the_row_is_gone_deletes_the_folder_but_one_lost_to_a_worker_keeps_it():
+    """The heartbeat can see a deleted row before any save does, and cancels the lease. Only
+    then is the folder this worker's to delete: a lease lost to another worker means that worker
+    may be using it."""
+
+    def run_and_lose(delete):
+        w = World()
+        lease = w.jobs.lease_for(w.job.id, "web")
+
+        def lose(request):
+            if delete:
+                w.jobs.delete(w.job.id)
+            lease.cancel()
+            return (200, {}, json.dumps({"resourceType": "Patient", "id": "p1"}))
+
+        with responses.RequestsMock(assert_all_requests_are_fired=False) as rsps:
+            rsps.add_callback(responses.GET, f"{ISS}/Patient/p1", callback=lose)
+            rsps.add(responses.GET, f"{ISS}/Observation", json={"resourceType": "Bundle"})
+            with pytest.raises(JobGone if delete else LeaseLost):
+                run_job(lease, w.deps)
+        return w
+
+    assert run_and_lose(delete=True).spool.handles == {}
+    assert list(run_and_lose(delete=False).spool.handles) == ["job-1"]

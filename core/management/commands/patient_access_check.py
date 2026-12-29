@@ -1,6 +1,6 @@
 """For operators after changing the USCDI Patient Access settings: can the next pull be delivered?
 
-Reads the settings as a pull would, names the backends that are on, dry-renders the key layout,
+Reads the settings as a new pull would, names the backends that are on, dry-renders the key layout,
 then probes the bucket when S3 is on: it must exist, and a zero-byte marker under `_probe/` must
 be writable and deletable (the only delete the bucket policy needs to allow). Exits non-zero with
 the reason when anything fails. Everything it reports is a `configuration` cause a pull would
@@ -15,7 +15,13 @@ from typing import Any
 from django.core.management.base import BaseCommand, CommandError
 from pydantic import ValidationError
 
-from core.patient_access.settings import read_patient_access_settings, validate_layout
+from core.patient_access.settings import (
+    PREFIX,
+    enabled_backends,
+    read_patient_access_settings,
+    read_s3_settings,
+    validate_layout,
+)
 from core.patient_access.wiring import NotConfigured, get_module
 from patient_access.core.vocab import BackendName
 from patient_access.destinations.s3 import boto3_client, sse_arguments
@@ -31,15 +37,20 @@ class Command(BaseCommand):
             get_module()
         except NotConfigured as e:
             raise CommandError(str(e)) from None
+        backends = enabled_backends()
+        if not backends:
+            raise CommandError(
+                f"settings: no storage backend is enabled: set {PREFIX}.jhe.enabled or {PREFIX}.s3.enabled"
+            )
         try:
-            pull_settings = read_patient_access_settings()
+            read_patient_access_settings()
+            s3 = read_s3_settings() if BackendName.S3 in backends else None
         except (ValueError, ValidationError) as e:
             raise CommandError(f"settings: {e}") from None
-        self.stdout.write(f"settings: ok; backends on: {', '.join(b.value for b in pull_settings.backends)}")
-        if BackendName.S3 not in pull_settings.backends or pull_settings.s3 is None:
+        self.stdout.write(f"settings: ok; backends on: {', '.join(b.value for b in backends)}")
+        if s3 is None:
             self.stdout.write(self.style.SUCCESS("JHE's own store takes every pull; no bucket to check."))
             return
-        s3 = pull_settings.s3
         try:
             validate_layout(s3.layout)
         except ValueError as e:

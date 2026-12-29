@@ -533,6 +533,23 @@ class Job(Record):
     def runnable_at(self, now: datetime) -> bool:
         return not self.status.terminal and (self.retry_at is None or self.retry_at <= now)
 
+    def erase(self) -> None:
+        """What a pull does not keep once it has ended, however it ended: the credentials, the
+        token's expiry, the hospital's patient id and the document records (their counts stay)."""
+        self.credentials.clear()
+        self.token_expires_at = None
+        self.source = self.source.model_copy(update={"ehr_patient_id": None})
+        self.documents.erase()
+
+
+class RunOutcome(Value):
+    """What one run left, for the runner: the job, and when a failed delivery is due its next
+    attempt. `delivery_retry_at` is None when the job ended, or waits on something another attempt
+    by the same worker would not change (settings that cannot be used)."""
+
+    job: Job
+    delivery_retry_at: datetime | None = None
+
 
 # --- the working directory -------------------------------------------------------------------
 

@@ -8,9 +8,11 @@ The appended part is the pull's start (UTC, to the second) and the first eight c
 job id, then `bundle.json`. Prefix fields: `participant.ref`, `participant.provider`,
 `attrs.<name>` (JHE's fields on the participant, by name: `patient_id`, `data_source_id`,
 `fhir_source_id`, `fhir_source_uri`) and `source.<name>` (`id`, a stable path-safe health-system
-identifier; `vendor`, `brand_id`, `brand_name`, `facility_id`, `ehr_patient_id`). The prefix may
-be empty. Each `/` segment is rendered and sanitised on its own, so no value can add or escape a
-segment.
+identifier; `vendor`, `brand_id`, `brand_name`, `facility_id`). Nothing else: the lists are fixed
+here, and the hospital's own patient id is not on them, since an object key is written to access
+logs, inventories and event notifications that the bundle's readers are not the only readers of.
+The prefix may be empty. Each `/` segment is rendered and sanitised on its own, so no value can
+add or escape a segment.
 
 The template is formatted against a flat table of plain strings, never against live objects:
 Python's format strings follow any attribute chain, and from a job object that reaches the
@@ -27,8 +29,9 @@ from typing import Any
 
 from patient_access.core.models import PARTICIPANT_PROVIDER, Job
 
-SOURCE_FIELDS: frozenset[str] = frozenset({"id", "vendor", "brand_id", "brand_name", "facility_id", "ehr_patient_id"})
+SOURCE_FIELDS: frozenset[str] = frozenset({"id", "vendor", "brand_id", "brand_name", "facility_id"})
 PARTICIPANT_FIELDS: frozenset[str] = frozenset({"ref", "provider"})
+ATTRS_FIELDS: frozenset[str] = frozenset({"patient_id", "data_source_id", "fhir_source_id", "fhir_source_uri"})
 TIME_FORMAT = "%Y%m%dT%H%M%SZ"
 OBJECT_NAME = "bundle.json"
 _NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
@@ -64,13 +67,13 @@ def _check_name(field: str) -> None:
     known = (
         (root == "participant" and len(parts) == 2 and parts[1] in PARTICIPANT_FIELDS)
         or (root == "source" and len(parts) == 2 and parts[1] in SOURCE_FIELDS)
-        or (root == "attrs" and len(parts) == 2)
+        or (root == "attrs" and len(parts) == 2 and parts[1] in ATTRS_FIELDS)
     )
     if not known:
         raise LayoutError(
             f"layout field {{{field}}} is unknown; the prefix may use participant.ref, participant.provider, "
-            f"attrs.<name>, or source.<{'|'.join(sorted(SOURCE_FIELDS))}> (the pull's time and job id are "
-            "appended by the engine itself)"
+            f"attrs.<{'|'.join(sorted(ATTRS_FIELDS))}>, or source.<{'|'.join(sorted(SOURCE_FIELDS))}> (the "
+            "pull's time and job id are appended by the engine itself)"
         )
 
 
@@ -103,9 +106,9 @@ def _values(job: Job) -> dict[str, str]:
         value = getattr(source, name)
         if value is not None:
             out[f"source.{name}"] = str(value)
-    for name, value in job.participant.fields().items():
-        if not isinstance(value, tuple):  # a list of studies is not a path segment
-            out[f"attrs.{name}"] = str(value)
+    attrs = job.participant.fields()
+    for name in sorted(ATTRS_FIELDS):
+        out[f"attrs.{name}"] = str(attrs[name])
     return out
 
 
