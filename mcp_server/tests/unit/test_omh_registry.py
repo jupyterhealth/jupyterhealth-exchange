@@ -12,6 +12,7 @@ from jhe_mcp.omh_registry import (
     schema_ids_for,
     short_name,
 )
+from omh_shim import SCHEMA_IDS
 
 # JHE's seed command, relative to this test: tests/unit -> tests -> mcp_server
 # -> <repo root>. Present in any monorepo checkout (incl. CI, which checks out
@@ -69,7 +70,7 @@ def test_short_name_extraction():
 
 def test_lookup_code_known():
     code = lookup_code("heart-rate")
-    assert code == "https://w3id.org/openmhealth|omh:heart-rate:2.0"
+    assert code == f"https://w3id.org/openmhealth|{SCHEMA_IDS['heart_rate']}"
 
 
 def test_lookup_code_ieee_uses_ieee_system():
@@ -147,3 +148,19 @@ def test_load_schema_clinical():
 def test_load_schema_unknown():
     with pytest.raises(KeyError):
         load_schema("omh:nonexistent:1.0")
+
+
+def test_versions_of_one_measure_are_a_single_candidate(monkeypatch):
+    """JHE returns every version for a search on one, so two versions must not trigger the count probe."""
+    from jhe_mcp import omh_registry
+
+    monkeypatch.setattr(
+        omh_registry,
+        "all_schema_ids",
+        lambda: frozenset({"omh:heart-rate:2.0", "omh:heart-rate:3.0", "ieee:heart-rate:1.0"}),
+    )
+    assert omh_registry.candidate_codes("heart-rate") == [
+        "https://w3id.org/ieee1752|ieee:heart-rate:1.0",
+        "https://w3id.org/openmhealth|omh:heart-rate:3.0",
+    ]
+    assert omh_registry.candidate_codes("omh:heart-rate:2.0") == ["https://w3id.org/openmhealth|omh:heart-rate:2.0"]
