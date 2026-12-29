@@ -20,6 +20,7 @@ from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.utils import timezone
 from oauth2_provider.models import AccessToken, get_application_model, get_grant_model
+from oauth2_provider.settings import oauth2_settings
 from rest_framework.test import APIClient
 
 from core.services.mcp_oauth_client import CLIENT_NAME, Variable
@@ -288,6 +289,61 @@ def test_invalid_redirect_address_fails_and_writes_nothing(environment):
 
     assert "redirect_uris" in message
     assert not Application.objects.filter(name=CLIENT_NAME).exists()
+
+
+@pytest.mark.django_db
+def test_invalid_redirect_address_on_a_rerun_fails_and_keeps_the_client(environment, user):
+    _sync()
+    environment.setenv(Variable.REDIRECT_URI, "ftp://mcp.example.test/oauth/callback")
+    environment.setenv(Variable.CLIENT_SECRET, SECOND_SECRET)
+
+    message = _sync_fails()
+
+    assert "redirect_uris" in message
+    assert _client().redirect_uris == REDIRECT_URI
+    response = _exchange_code(CLIENT_ID, FIRST_SECRET, user)
+    assert response == ACCEPTED
+
+
+@pytest.mark.django_db
+def test_an_invalid_field_the_command_does_not_set_leaves_a_rotation_alone(environment, user):
+    _sync()
+    # django-oauth-toolkit allows only https origins, so this row would fail Django admin's checks.
+    Application.objects.filter(name=CLIENT_NAME).update(allowed_origins="http://localhost:3000")
+    environment.setenv(Variable.CLIENT_SECRET, SECOND_SECRET)
+
+    assert _sync() == f"{CLIENT_NAME}: updated\n"
+
+    assert _client().allowed_origins == "http://localhost:3000"
+    response = _exchange_code(CLIENT_ID, SECOND_SECRET, user)
+    assert response == ACCEPTED
+
+
+@pytest.mark.django_db
+def test_rotation_works_without_the_oidc_signing_key(environment, monkeypatch):
+    # A one-off ops container may start without OIDC_RSA_PRIVATE_KEY; the RS256 algorithm is the
+    # administrator's to keep, not a reason to refuse a new secret.
+    _sync()
+    monkeypatch.setattr(oauth2_settings, "OIDC_RSA_PRIVATE_KEY", "")
+    environment.setenv(Variable.CLIENT_SECRET, SECOND_SECRET)
+
+    assert _sync() == f"{CLIENT_NAME}: updated\n"
+
+    assert _client().algorithm == Application.RS256_ALGORITHM
+
+
+@pytest.mark.django_db
+def test_hs256_on_a_rerun_fails_and_names_the_algorithm(environment, user):
+    _sync()
+    Application.objects.filter(name=CLIENT_NAME).update(algorithm=Application.HS256_ALGORITHM)
+    environment.setenv(Variable.CLIENT_SECRET, SECOND_SECRET)
+
+    message = _sync_fails()
+
+    assert "HS256" in message
+    assert "RS256" in message
+    response = _exchange_code(CLIENT_ID, FIRST_SECRET, user)
+    assert response == ACCEPTED
 
 
 @pytest.mark.django_db

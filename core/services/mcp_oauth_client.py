@@ -12,6 +12,11 @@ the MCP server needs (confidential, authorization code, secret hashed). Everythi
 when the client is created, so an administrator's later change to it, such as turning the consent
 screen back on, survives a rerun.
 
+A new client must pass the model's validation in full. An update fails only on the fields the run
+sets: a field an administrator owns, such as ``allowed_origins``, can be invalid without stopping a
+secret rotation. The exception is an HS256 algorithm, which cannot work with a hashed secret, so an
+update refuses it.
+
 django-oauth-toolkit hashes the secret when the application is saved, so a stored secret cannot be
 read back. It is current only when it is a hash that ``check_password`` accepts, as the token
 endpoint would; a secret stored unhashed is never current, so the run hashes it. A new secret is
@@ -140,12 +145,20 @@ def _secret_is_current(secret: str, stored: str) -> bool:
     return _is_hash(stored) and bool(check_password(secret, stored))
 
 
-def _describe(error: DjangoValidationError) -> str:
-    return "; ".join(f"{field}: {' '.join(messages)}" for field, messages in error.message_dict.items())
+_MANAGED_FIELDS = frozenset(_Managed.model_fields)
 
 
-def _validate_and_save(application: AbstractApplication) -> None:
+def _describe(messages: Mapping[str, list[str]]) -> str:
+    return "; ".join(f"{field}: {' '.join(field_messages)}" for field, field_messages in messages.items())
+
+
+def _validate_and_save(application: AbstractApplication, *, fields: frozenset[str] | None = None) -> None:
     """Save after the model's own validation, the checks Django admin applies to the same row.
+
+    ``fields`` limits the failures that count to those on the fields named; ``None`` counts them all.
+    The validation still runs on the whole row, so django-oauth-toolkit stays the one source of what
+    a valid redirect URI is. A failure on a field outside ``fields`` is left for whoever owns that
+    field, and the save goes ahead.
 
     The secret is left out: it is still plain text here, and its 255-character limit applies to the
     hash the save stores, not to the secret the MCP server sends.
@@ -153,8 +166,12 @@ def _validate_and_save(application: AbstractApplication) -> None:
     try:
         application.full_clean(exclude=["client_secret"])
     except DjangoValidationError as error:
-        # `from None`: a validation error's params carry field values, so keep it out of the traceback.
-        raise ClientError(f"{CLIENT_NAME} is not valid: {_describe(error)}") from None
+        failures = {
+            field: messages for field, messages in error.message_dict.items() if fields is None or field in fields
+        }
+        if failures:
+            # `from None`: a validation error's params carry field values, so keep it out of the traceback.
+            raise ClientError(f"{CLIENT_NAME} is not valid: {_describe(failures)}") from None
     application.save()
 
 
@@ -162,8 +179,9 @@ def sync(config: ClientConfig) -> Outcome:
     """Create the client, or bring it in line with ``config``.
 
     Raises ``ClientError``, having changed nothing, when more than one application is named
-    ``JHE MCP Server``, when another application already has the client id, or when the result
-    would not be a valid application.
+    ``JHE MCP Server``, when another application already has the client id, when a new client would
+    not be a valid application, when an update leaves a field this sets invalid, or when an update
+    finds the algorithm set to HS256.
     """
     Application = get_application_model()
     managed = _Managed(client_id=config.client_id, redirect_uris=config.redirect_uris)
@@ -206,9 +224,17 @@ def sync(config: ClientConfig) -> Outcome:
         if not stale and secret_is_current:
             return Outcome.UNCHANGED
 
+        if current.algorithm == AbstractApplication.HS256_ALGORITHM:
+            # HS256 signs ID tokens with the secret itself, so it needs the secret stored unhashed,
+            # and this client's secret is always hashed. The algorithm is the administrator's.
+            raise ClientError(
+                f"{CLIENT_NAME} has its algorithm set to HS256, which needs the client secret stored "
+                "unhashed, and this client's secret is always hashed. Set its algorithm to RS256 in "
+                "Django admin and run this again."
+            )
         for field, value in stale.items():
             setattr(current, field, value)
         if not secret_is_current:
             current.client_secret = secret
-        _validate_and_save(current)
+        _validate_and_save(current, fields=_MANAGED_FIELDS)
         return Outcome.UPDATED
