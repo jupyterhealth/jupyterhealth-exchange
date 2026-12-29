@@ -62,7 +62,7 @@ def create_study(
         scope_code, _ = CodeableConcept.objects.update_or_create(
             coding_system=coding_system_for(code),
             coding_code=code,
-            text=code,
+            defaults={"text": code},
         )
         StudyScopeRequest.objects.create(study=study, scope_code=scope_code)
     return study
@@ -129,7 +129,7 @@ def add_observations(patient: Patient, code: Code | str, n: int) -> None:
     scope_code, _ = CodeableConcept.objects.update_or_create(
         coding_system=coding_system_for(code),
         coding_code=code,
-        text=code,
+        defaults={"text": code},
     )
     observations = []
 

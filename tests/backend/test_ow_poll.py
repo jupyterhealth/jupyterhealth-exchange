@@ -10,6 +10,7 @@ import pytest
 from django.core.management import call_command
 from django.utils import timezone
 
+from core.management.commands.ow_poll import HEART_RATE_CODE
 from core.models import (
     OW_USER_ID_SYSTEM,
     CodeableConcept,
@@ -192,7 +193,8 @@ def test_creates_observation_for_consented_patient(db, ow_user, patient_with_con
 
     obs = Observation.objects.filter(subject_patient=patient_with_consent)
     assert obs.count() == 1
-    assert obs.first().codeable_concept == hr_concept
+    # The patient consented to hr_concept; the row is filed under whichever heart-rate version omh-shim emits.
+    assert obs.first().codeable_concept.coding_code == HEART_RATE_CODE
     assert ObservationIdentifier.objects.filter(
         observation=obs.first(), system=NORMALIZED_SYSTEM, value="user-123:heart_rate:2024-01-01T00:00:00Z"
     ).exists()
@@ -1165,7 +1167,7 @@ def test_resting_heart_rate_is_polled_under_the_heart_rate_code(db, ow_user, pat
     with patch("core.management.commands.ow_poll.requests.get", side_effect=_get):
         call_command("ow_poll", stdout=StringIO())
 
-    obs = Observation.objects.get(subject_patient=patient_with_consent, codeable_concept=hr_concept)
+    obs = Observation.objects.get(subject_patient=patient_with_consent, codeable_concept__coding_code=HEART_RATE_CODE)
     assert obs.omh_data["body"]["temporal_relationship_to_sleep"] == "during sleep"
     assert ObservationIdentifier.objects.filter(
         observation=obs, value="user-123:resting_heart_rate:2026-09-19T23:30:00+00:00"

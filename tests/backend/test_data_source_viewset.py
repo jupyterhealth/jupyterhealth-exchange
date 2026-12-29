@@ -63,8 +63,13 @@ def test_get_all_scopes(api_client, device, hr_study):
     r = api_client.get("/api/v1/data_sources/all_scopes")
     assert r.status_code == 200, r.text
     scopes = r.json()
-    assert len(scopes) == 1
-    assert scopes[0]["codingCode"] == Code.HeartRate.value
+    # The study's code, plus the three codes migration 0054 adds to every database.
+    assert {scope["codingCode"] for scope in scopes} == {
+        Code.HeartRate.value,
+        "omh:heart-rate:3.0",
+        "omh:oxygen-saturation:3.0",
+        "omh:respiratory-rate:3.0",
+    }
 
 
 def test_supported_scopes(api_client, superuser, device):

@@ -43,6 +43,15 @@ class Patient(models.Model):
             studypatientscopeconsent__study_patient__patient=self,
         ).distinct()
 
+    def consent_covered_scopes(self):
+        """The codes this patient's consent covers, for accepting or ingesting their data.
+
+        Consent is about the measure, not the schema version: a yes to ``omh:heart-rate:2.0``
+        in any study covers ``3.0`` as well, and a patient who has said yes to no version of
+        a measure is covered for none of them.
+        """
+        return CodeableConcept.same_measure(self.consolidated_consented_scopes())
+
     def get_ow_user_id(self):
         """The patient's Open Wearables user id, or None when they have not linked OW.
 
