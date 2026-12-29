@@ -128,6 +128,18 @@ This stack is for development only. The production image and `fly.toml` are unch
 > [!NOTE]
 > Due to browser security restrictions and the [oidc-client-ts](https://github.com/authts/oidc-client-ts) used for authentication, the web app **must be accessed over HTTPS for any hostname other than localhost** - see [Running in Production](#running-in-production) below.
 
+### The MCP server's OAuth client
+
+The [MCP server](mcp_server/) signs in to JHE as a confidential OAuth client. To create that client, or bring it up to date, run `python manage.py sync_mcp_oauth_client` with these set:
+
+| Variable | Value |
+| --- | --- |
+| `MCP_OAUTH_CLIENT_ID` | the MCP server's `JHE_CLIENT_ID` |
+| `MCP_OAUTH_CLIENT_SECRET` | the MCP server's `JHE_CLIENT_SECRET`, the secret itself (not a hash) |
+| `MCP_OAUTH_REDIRECT_URI` | `https://<mcp host>/oauth/callback` |
+
+It creates or updates the application named `JHE MCP Server` and prints `created`, `updated` or `unchanged`. It is safe to run again. A new secret replaces the old one, which stops working at once; tokens already issued stay valid. Every run sets the client id, secret and redirect URI, and keeps the client confidential, with the authorization code grant and its secret hashed. The rest, such as `skip_authorization`, which turns the consent screen off, is set only when the client is created, so a change made to it in Django admin survives a rerun. If a variable is missing, it fails and changes nothing. `seed` runs the same step when all three are set and skips it otherwise; the Docker stack sets them.
+
 
 
 ## Who and What the App Manages
