@@ -602,6 +602,14 @@ def create_aux_resource(resource_type, data, fhir_source, upstream_id=None):
     return _save_aux(FhirAuxResource(), resource_type, _aux_body(data), fhir_source, upstream_id, remedy)
 
 
+class AuxWrite(StrEnum):
+    """What an import's write did to the record: created it, refreshed it, or left it as it was."""
+
+    CREATED = "created"
+    UPDATED = "updated"
+    UNCHANGED = "unchanged"
+
+
 def import_aux_resource(resource_type, data, fhir_source, upstream_id=None):
     """Create a FhirAuxResource, or overwrite the one already stored for ``upstream_id`` under ``fhir_source``.
 
@@ -612,18 +620,18 @@ def import_aux_resource(resource_type, data, fhir_source, upstream_id=None):
     so ``last_updated`` only moves when the record changed. A body with no upstream id cannot be
     matched and always creates.
 
-    Returns ``(instance, created)``.
+    Returns ``(instance, AuxWrite)``.
     """
     body = _aux_body(data)
     if not upstream_id:
-        return create_aux_resource(resource_type, body, fhir_source), True
+        return create_aux_resource(resource_type, body, fhir_source), AuxWrite.CREATED
     for attempt in range(2):
         existing = FhirAuxResource.objects.filter(
             fhir_source=fhir_source, resource_type=resource_type, fhir_resource_id=upstream_id
         ).first()
         if existing is None:
             try:
-                return create_aux_resource(resource_type, body, fhir_source, upstream_id=upstream_id), True
+                return create_aux_resource(resource_type, body, fhir_source, upstream_id=upstream_id), AuxWrite.CREATED
             except DuplicateAuxResource:
                 # A parallel import created the row between the lookup and the insert: go round
                 # once more and overwrite it. A second collision is not a race and is raised.
@@ -631,9 +639,9 @@ def import_aux_resource(resource_type, data, fhir_source, upstream_id=None):
                     raise
                 continue
         if existing.fhir_data == _stored_body(existing, body, fhir_source):
-            return existing, False
+            return existing, AuxWrite.UNCHANGED
         remedy = "Another write changed this record during the import; retry it."
-        return _save_aux(existing, resource_type, body, fhir_source, upstream_id, remedy), False
+        return _save_aux(existing, resource_type, body, fhir_source, upstream_id, remedy), AuxWrite.UPDATED
 
 
 # ---------------------------------------------------------------------------

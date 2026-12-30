@@ -7,15 +7,17 @@
                                     hospital's patient id and the document list erased
 
 The job is saved after every step, every save fenced by the worker's lease. A retry after a
-delivery failure starts at `fetched` and never touches the EHR again; a resumed run whose working
-directory was lost (another machine, a redeploy) refetches while the token lives and fails
-honestly when it does not. A pull is all or nothing at the fetch: when the EHR's authorization
+delivery failure starts at `fetched` and never touches the EHR again: the worker that fetched
+keeps the job between attempts (`RunOutcome.delivery_retry_at`; the runner waits), since the
+working directory is on its disk. A resumed run whose working directory was lost (another
+machine, a redeploy) refetches while the token lives and fails honestly when it does not. A pull is all or nothing at the fetch: when the EHR's authorization
 ends before every granted type and document was fetched, the job fails and asks the patient to
 connect again, rather than delivering part of the record. Delivery is per backend: every backend
 on the job is required, each is retried on its own (three attempts, a minute then five minutes
 apart), one that is done is never run again, and nothing is rolled back. Scheduling and claiming
 are not its concern: the runner calls it under a lease, and `LeaseLost` from any save stops it
-without another write.
+without another write. A job whose row was deleted mid-run (`JobGone`) stops the same way, and
+its working directory is deleted.
 """
 
 from __future__ import annotations
@@ -37,10 +39,12 @@ from .interfaces import (
     ConsentCheck,
     ConsentWithdrawn,
     DeliveryFailed,
+    JobGone,
     JobStore,
     Spool,
     SpoolHandle,
     StorageBackend,
+    job_gone,
 )
 from .lease import Lease, LeaseLost
 from .log import JobLog, Phase, job_log, log_failure
@@ -52,6 +56,7 @@ from .models import (
     JobStatus,
     OutcomeStatus,
     PendingUpload,
+    RunOutcome,
     SkipReason,
     Source,
 )
@@ -74,12 +79,16 @@ def utcnow() -> datetime:
 
 
 SettingsProvider = Callable[[], PatientAccessSettings]
-"""The settings as they stand now; read once per attempt (JHE: from its `JheSetting` rows)."""
+"""The settings every pull needs, as they stand now; read once per attempt (JHE: from its
+`JheSetting` rows). A backend's own settings are read by the `BackendFactory`, only for a job
+that delivers to it."""
 SourceSettingsProvider = Callable[[Source], SourceSettings]
 """The vendor's registration and query table for a pull's source (JHE: from its EhrVendor row by
 the source's vendor name). Raises KeyError when the vendor is no longer set up."""
 BackendFactory = Callable[[BackendName, PatientAccessSettings], StorageBackend]
-"""A backend built for one attempt from that attempt's settings."""
+"""A backend built for one attempt of one delivery, from that attempt's settings and the
+backend's own, read now. Raising (the backend's settings cannot be used) fails that attempt of
+that delivery, cause `configuration`; the job's other deliveries are not touched."""
 
 
 @dataclass(frozen=True)
@@ -98,10 +107,10 @@ class Deps:
     http: requests.Session | None = None  # None: one per fetch, with the profile's retries
 
 
-def run_job(lease: Lease, deps: Deps) -> Job:
+def run_job(lease: Lease, deps: Deps) -> RunOutcome:
     job = deps.jobs.get(lease.job_id)
     if job.status.terminal:
-        return job
+        return RunOutcome(job=job)
     job.runs += 1
     log = job_log(job, Phase.RUN)
     try:
@@ -110,26 +119,49 @@ def run_job(lease: Lease, deps: Deps) -> Job:
         # Nothing is lost: the next run reads the settings again, after the longest wait.
         _wait(job, deps, lease, f"settings not usable: {type(e).__name__}", FailureCause.CONFIGURATION)
         log.error("settings not usable (%s); will retry", type(e).__name__)
-        return job
+        return RunOutcome(job=job)
     if job.credentials.spool_key is None:
         job.credentials.spool_key = SecretStr(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())
     handle = deps.spool.open(
         job.spool_ref or job.id, base64.urlsafe_b64decode(job.credentials.spool_key.get_secret_value())
     )
-    job.spool_ref = handle.ref
-    job.retry_at = None
-    deps.jobs.save(job, lease)
+    deleted = False
     try:
-        if job.runs > 1 and not _spool_intact(job, handle, deps, lease, log):
-            return job
-        if job.status in (JobStatus.QUEUED, JobStatus.FETCHING):
-            _fetch(job, handle, settings, deps, lease)
-        lease.check()
-        if job.status in (JobStatus.FETCHED, JobStatus.DELIVERING, JobStatus.RETRYING):
-            _deliver(job, handle, settings, deps, lease)
+        job.spool_ref = handle.ref
+        job.retry_at = None
+        deps.jobs.save(job, lease)
+        _run_phases(job, handle, settings, deps, lease, log)
+    except JobGone:
+        deleted = True
+        raise
+    except LeaseLost:
+        # Lost to another worker, who may be using this directory, or the row was deleted and
+        # the heartbeat saw it first: only then is the directory this worker's to delete.
+        deleted = job_gone(deps.jobs, job.id)
+        if deleted:
+            raise JobGone(job.id) from None
+        raise
     finally:
         handle.close()
-    return job
+        if deleted:
+            log.warning("the pull was deleted; deleting its working directory")
+            deps.spool.delete(handle.ref)
+    # Still retrying after a whole run: a delivery failed and is due another attempt. The
+    # runner keeps the job until then, so the retry finds the files this run fetched.
+    retrying = job.status is JobStatus.RETRYING
+    return RunOutcome(job=job, delivery_retry_at=job.retry_at if retrying else None)
+
+
+def _run_phases(
+    job: Job, handle: SpoolHandle, settings: PatientAccessSettings, deps: Deps, lease: Lease, log: JobLog
+) -> None:
+    if job.runs > 1 and not _spool_intact(job, handle, deps, lease, log):
+        return
+    if job.status in (JobStatus.QUEUED, JobStatus.FETCHING):
+        _fetch(job, handle, settings, deps, lease)
+    lease.check()
+    if job.status in (JobStatus.FETCHED, JobStatus.DELIVERING, JobStatus.RETRYING):
+        _deliver(job, handle, settings, deps, lease)
 
 
 def _wait(job: Job, deps: Deps, lease: Lease, failure: str, cause: FailureCause) -> None:
@@ -256,6 +288,9 @@ class _Progress:
     def ended(self, upload: PendingUpload) -> None:
         self.delivery.pending_uploads = [u for u in self.delivery.pending_uploads if u != upload]
         self.deps.jobs.save(self.job, self.lease)
+
+    def check(self) -> None:
+        self.lease.check()
 
 
 def _deliver(job: Job, handle: SpoolHandle, settings: PatientAccessSettings, deps: Deps, lease: Lease) -> None:
@@ -397,11 +432,8 @@ def _finish(job: Job, deps: Deps, lease: Lease) -> None:
     delete the directory the new owner is using. A directory whose delete fails is unreferenced
     from then on, and the sweep removes it."""
     spool_ref, job.spool_ref = job.spool_ref, None
-    job.credentials.clear()
-    job.token_expires_at = None
+    job.erase()
     job.retry_at = None
-    job.source = job.source.model_copy(update={"ehr_patient_id": None})
-    job.documents.erase()
     job.finished_at = deps.clock()
     deps.jobs.save(job, lease)
     if spool_ref:

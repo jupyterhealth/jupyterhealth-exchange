@@ -2,7 +2,7 @@
 
 import pytest
 
-from jhe.settings import env_flag
+from jhe.settings import env_flag, env_text
 
 
 @pytest.mark.parametrize("value", ["1", "true", "True", "YES", "on"])
@@ -21,3 +21,19 @@ def test_false_spellings(monkeypatch, value):
 def test_unset(monkeypatch):
     monkeypatch.delenv("JHE_TEST_FLAG", raising=False)
     assert env_flag("JHE_TEST_FLAG") is False
+
+
+@pytest.mark.parametrize("value", ["", None])
+def test_text_that_is_empty_or_unset_is_the_default(monkeypatch, value):
+    """`os.getenv(name, default)` returns "" for `NAME=`, which an env file or a compose file
+    produces for a variable named without a value."""
+    if value is None:
+        monkeypatch.delenv("JHE_TEST_TEXT", raising=False)
+    else:
+        monkeypatch.setenv("JHE_TEST_TEXT", value)
+    assert env_text("JHE_TEST_TEXT", "/tmp/default") == "/tmp/default"
+
+
+def test_text_that_is_set_is_used(monkeypatch):
+    monkeypatch.setenv("JHE_TEST_TEXT", "/data/pulls")
+    assert env_text("JHE_TEST_TEXT", "/tmp/default") == "/data/pulls"

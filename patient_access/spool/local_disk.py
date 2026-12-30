@@ -1,6 +1,6 @@
 """LocalDiskSpool: one working directory per job on the worker's disk, every byte encrypted with the job's key.
 
-Layout under {root}/{ref}/:
+Layout under {root}/job-{ref}/:
     {Type}.ndjson       one Fernet token per line, each the JSON of one resource (append and
                         per-line durability; a crash loses at most the line being written)
     blobs/{id}.cs       a document, Cobblestone streaming AEAD: written and read in chunks, so
@@ -45,6 +45,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from patient_access.core.models import BlobMeta, JsonObject, SpoolIndex
 
 CHUNK = 64 * 1024
+FOLDER_PREFIX = "job-"  # every folder the spool makes, and the only ones its cleanup may delete
 _SAFE = re.compile(r"[^A-Za-z0-9._-]")
 _BLOB_KEY_INFO = b"patient-access/spool/blob"
 _RESOURCE_KEY_INFO = b"patient-access/spool/resources"
@@ -260,23 +261,38 @@ class LocalDiskSpoolHandle:
 
 
 class LocalDiskSpool:
+    """`root` holds one folder per job, named `job-<ref>`. Cleanup deletes folders, so it only
+    ever looks at names with that prefix: whatever else is under the root is not the spool's, and
+    a root that turns out to be the wrong directory loses nothing. The root must be absolute, so
+    it can never mean the process's current directory."""
+
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root)  # created on first open, so a server that never pulls never writes here
+        if not self.root.is_absolute():
+            raise ValueError("the spool's root must be an absolute path")
+
+    def _folder(self, ref: str) -> Path:
+        """The one place a ref becomes a path. A ref is the bare name (a job keeps it as its
+        `spool_ref`, and gets it back from the handle); only the folder carries the prefix."""
+        return self.root / f"{FOLDER_PREFIX}{safe(ref)}"
 
     def open(self, ref: str, key: bytes) -> LocalDiskSpoolHandle:
-        return LocalDiskSpoolHandle(safe(ref), self.root / safe(ref), key)
+        return LocalDiskSpoolHandle(safe(ref), self._folder(ref), key)
 
     def delete(self, ref: str) -> None:
-        shutil.rmtree(self.root / safe(ref), ignore_errors=True)
+        shutil.rmtree(self._folder(ref), ignore_errors=True)
 
     def sweep(self, keep: frozenset[str], older_than: timedelta) -> list[str]:
+        """Returns the refs of the folders deleted."""
         if not self.root.exists():
             return []
         cutoff = time.time() - older_than.total_seconds()
-        kept = {safe(k) for k in keep}
+        kept = {self._folder(k).name for k in keep}
         gone = []
         for p in self.root.iterdir():
-            if p.is_dir() and p.name not in kept and p.stat().st_mtime < cutoff:
+            if not p.name.startswith(FOLDER_PREFIX) or p.is_symlink() or not p.is_dir():
+                continue
+            if p.name not in kept and p.stat().st_mtime < cutoff:
                 shutil.rmtree(p, ignore_errors=True)
-                gone.append(p.name)
+                gone.append(p.name.removeprefix(FOLDER_PREFIX))
         return gone

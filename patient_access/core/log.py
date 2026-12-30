@@ -11,7 +11,8 @@ the log gets the type, a sanitised message and the traceback's frames, which say
 without what the data was.
 
 The HTTP library's own request lines (urllib3, at DEBUG) carry query strings with the EHR
-patient id; JHE pins those loggers to WARNING.
+patient id, and the AWS SDK's (botocore, boto3, s3transfer) carry request bodies; JHE pins those
+loggers to WARNING.
 """
 
 from __future__ import annotations

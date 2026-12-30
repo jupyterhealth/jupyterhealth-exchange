@@ -1,5 +1,6 @@
 import logging
 import os
+import tempfile
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path, PosixPath
@@ -48,6 +49,12 @@ def env_flag(name: str) -> bool:
     """A boolean from the environment: 1, true, yes or on (any case) is true; unset, empty or
     anything else is false. `bool(os.getenv(...))` made `DEBUG=false` true."""
     return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def env_text(name: str, default: str) -> str:
+    """Text from the environment, or `default` when the variable is unset or empty: an env file
+    or a compose file that names a variable without a value sets it to the empty string."""
+    return os.getenv(name) or default
 
 
 # SECURITY WARNING: don't run with debug turned on in production!
@@ -297,6 +304,28 @@ OAUTH2_PROVIDER = {
     "ACCESS_TOKEN_EXPIRE_SECONDS": 1209600,  # 2 weeks
 }
 OAUTH2_PROVIDER_APPLICATION_MODEL = "oauth2_provider.Application"
+
+# USCDI Patient Access, the server-side EHR pull. Off until PATIENT_ACCESS_ENABLED is true: a
+# deployment that does not use it runs exactly as before. Deploy-time values only; which storage
+# backends are on, the bucket, its credentials, the document caps and the key layout are
+# JheSetting rows under `patient_access.` (validated on save; see core/patient_access/settings.py).
+PATIENT_ACCESS_ENABLED = env_flag("PATIENT_ACCESS_ENABLED")
+# Required when the pull is on (startup fails without them; ignored when it is off). Fernet keys,
+# comma-separated, the first encrypts: the hospital's tokens, PKCE verifiers and the pulls' keys
+# at rest. Rotate by prepending a new key and dropping the old one once pulls drain.
+PATIENT_ACCESS_ENCRYPTION_KEYS = [
+    k.strip() for k in os.getenv("PATIENT_ACCESS_ENCRYPTION_KEYS", "").split(",") if k.strip()
+]
+# Where a pull waits between fetch and delivery, encrypted with the pull's own key; deleted when
+# the pull ends. A folder under the system's temporary directory unless set (an empty value
+# counts as unset). It needs room for the largest pull's documents and is each process's own:
+# nothing is shared between processes or containers, so it needs no shared volume. Cleanup
+# deletes folders under it, so with the pull on JHE refuses to start on a relative path, or on
+# the application's directory or one above it (core/patient_access/wiring.py).
+PATIENT_ACCESS_WORKING_DIR = env_text(
+    "PATIENT_ACCESS_WORKING_DIR", os.path.join(tempfile.gettempdir(), "jhe-patient-access")
+)
+PATIENT_ACCESS_ALLOW_HTTP = DEBUG  # plain-http hospital endpoints (a local sandbox) in development only
 
 # SMART on FHIR token exchange (/o/token-exchange) is configured at runtime via
 # JheSettings, not env vars — see the `auth.sof.*` keys seeded in

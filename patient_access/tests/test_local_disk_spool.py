@@ -10,7 +10,7 @@ from cryptography.exceptions import InvalidTag
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from patient_access.spool.local_disk import LocalDiskSpool
+from patient_access.spool.local_disk import FOLDER_PREFIX, LocalDiskSpool
 
 KEY = bytes(range(32))
 OTHER_KEY = bytes(range(1, 33))
@@ -117,11 +117,11 @@ def test_delete_and_sweep(spool):
     spool.open("recent", KEY)
     old = time.time() - 3600
     for name in ("live", "orphan"):
-        os.utime(spool.root / name, (old, old))
+        os.utime(spool.root / f"job-{name}", (old, old))
     assert spool.sweep(frozenset({"live"}), timedelta(minutes=30)) == ["orphan"]
     spool.delete("live")
     spool.delete("live")  # tolerates a working directory that is already gone
-    assert sorted(p.name for p in spool.root.iterdir()) == ["recent"]
+    assert sorted(p.name for p in spool.root.iterdir()) == ["job-recent"]
 
 
 def test_the_root_is_created_on_first_open(tmp_path):
@@ -129,7 +129,54 @@ def test_the_root_is_created_on_first_open(tmp_path):
     assert not (tmp_path / "not-yet").exists()
     assert spool.sweep(frozenset(), timedelta(0)) == []
     spool.open("j", KEY)
-    assert (tmp_path / "not-yet" / "j").is_dir()
+    assert (tmp_path / "not-yet" / "job-j").is_dir()
+
+
+def test_a_folder_is_named_with_the_prefix_and_its_ref_stays_the_bare_name(spool):
+    """A job keeps the handle's ref and reopens with it: it must name the same folder again,
+    not a folder with the prefix twice."""
+    first = spool.open("3f9a1c2e", KEY)
+    assert first.ref == "3f9a1c2e" and first.path == spool.root / f"{FOLDER_PREFIX}3f9a1c2e"
+    first.close()
+    again = spool.open(first.ref, KEY)
+    assert again.ref == first.ref and again.path == first.path
+    spool.delete(first.ref)
+    assert not first.path.exists()
+
+
+def test_cleanup_deletes_only_unreferenced_job_folders_whatever_else_is_under_the_root(spool):
+    """A root that is the wrong directory (an application tree) loses nothing: only folders the
+    spool named are looked at."""
+    spool.open("live", KEY)
+    spool.open("orphan", KEY)
+    for name in ("core", "jhe", "jobs", ".git"):
+        (spool.root / name).mkdir()
+        (spool.root / name / "kept.py").write_text("x")
+    (spool.root / "job-a-file").write_text("x")
+    (spool.root / "manage.py").write_text("x")
+    (spool.root / "job-linked").symlink_to(spool.root / "core")
+    old = time.time() - 3600
+    for p in spool.root.iterdir():
+        os.utime(p, (old, old), follow_symlinks=False)
+    assert spool.sweep(frozenset({"live"}), timedelta(minutes=30)) == ["orphan"]
+    assert sorted(p.name for p in spool.root.iterdir()) == [
+        ".git",
+        "core",
+        "jhe",
+        "job-a-file",
+        "job-linked",
+        "job-live",
+        "jobs",
+        "manage.py",
+    ]
+    assert (spool.root / "core" / "kept.py").exists()
+
+
+@pytest.mark.parametrize("root", ["", ".", "relative/dir"])
+def test_a_root_that_is_not_absolute_is_refused(root):
+    """An empty or relative root means the process's current directory."""
+    with pytest.raises(ValueError, match="absolute"):
+        LocalDiskSpool(root)
 
 
 def test_a_blob_moved_into_another_job_does_not_decrypt(spool):

@@ -68,6 +68,9 @@ class Progress:
     def ended(self, upload):
         pass
 
+    def check(self):
+        pass
+
 
 BLOCK = os.urandom(MiB)
 WRAPPED = json.dumps(

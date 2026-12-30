@@ -16,6 +16,7 @@ from .jhe_user import JheUser, JheUserManager
 from .observation import Observation, ObservationIdentifier
 from .organization import Organization
 from .patient import OW_USER_ID_SYSTEM, Patient, PatientIdentifier, PatientOrganization
+from .patient_access import PatientAccessAuthAttempt, PatientAccessJob
 from .patient_invitation import PatientInvitation
 from .practitioner import Practitioner, PractitionerIdentifier, PractitionerOrganization
 from .practitioner_client import PractitionerClient
@@ -45,6 +46,8 @@ __all__ = [
     "Organization",
     "OW_USER_ID_SYSTEM",
     "Patient",
+    "PatientAccessAuthAttempt",
+    "PatientAccessJob",
     "PatientIdentifier",
     "PatientInvitation",
     "PatientOrganization",

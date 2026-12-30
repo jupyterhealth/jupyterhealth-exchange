@@ -33,6 +33,7 @@ from core.fhir.fhir_validation import validate_fhir_resource
 from core.models import FhirSource, JheUser, Patient
 from core.serializers import FHIRAuxResourceSerializer
 from core.views.fhir import (
+    AuxWrite,
     Store,
     authorize_source_write,
     create_observation,
@@ -88,6 +89,8 @@ class Imported(BaseModel):
     resource: JsonObject
     # True for a new record; False for one already stored under the source, refreshed or unchanged.
     created: bool
+    # True when the record already stored was identical, so nothing was written.
+    unchanged: bool = False
     dropped: tuple[str, ...] = ()
     enriched: tuple[JsonObject, ...] = ()
 
@@ -169,16 +172,17 @@ def write(converted: Converted, context: WriteContext) -> Imported:
     if store is None:
         raise MethodNotAllowed("POST", detail=f"The 'create' interaction is not allowed for {resource_type}.")
     if store is Store.MAPPED:
-        resource, created = create_observation(r5, context.user), True
+        resource, outcome = create_observation(r5, context.user), AuxWrite.CREATED
     else:
         data, upstream_id = extract_upstream_id(resource_type, r5, context.fhir_source)
         validate_fhir_resource(resource_type, data)
-        instance, created = import_aux_resource(resource_type, data, context.fhir_source, upstream_id=upstream_id)
+        instance, outcome = import_aux_resource(resource_type, data, context.fhir_source, upstream_id=upstream_id)
         resource = FHIRAuxResourceSerializer().to_representation(instance)
     return Imported(
         resource_type=resource_type,
         resource=resource,
-        created=created,
+        created=outcome is AuxWrite.CREATED,
+        unchanged=outcome is AuxWrite.UNCHANGED,
         dropped=converted.dropped,
         enriched=converted.enriched,
     )
