@@ -289,6 +289,9 @@ class _Progress:
         self.delivery.pending_uploads = [u for u in self.delivery.pending_uploads if u != upload]
         self.deps.jobs.save(self.job, self.lease)
 
+    def check(self) -> None:
+        self.lease.check()
+
 
 def _deliver(job: Job, handle: SpoolHandle, settings: PatientAccessSettings, deps: Deps, lease: Lease) -> None:
     log = job_log(job, Phase.DELIVER)

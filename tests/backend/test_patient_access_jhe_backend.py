@@ -33,8 +33,8 @@ from core.patient_access.backends.jhe import JheBackend
 from core.patient_access.consent import consenting_study_ids, require_consent
 from core.patient_access.services import IdentifierConflict, attach_patient_identifier, pull_participant
 from core.patient_access.wiring import get_module
-from patient_access.core.interfaces import ConsentWithdrawn, DeliveryFailed
-from patient_access.core.lease import Lease
+from patient_access.core.interfaces import ConsentWithdrawn, DeliveryFailed, JobGone
+from patient_access.core.lease import Lease, LeaseLost
 from patient_access.core.models import Delivery, DeliveryStatus, JobStatus
 from patient_access.core.pipeline import MAX_DELIVERY_ATTEMPTS, run_job
 from patient_access.core.vocab import BackendName, FailureCause, TypeChoice
@@ -47,11 +47,22 @@ TEST_KEY = Fernet.generate_key().decode()
 
 
 class Progress:
+    """Counts the lease checks. With `stop_after`, every check after that many raises `LeaseLost`,
+    as the pipeline's does once the heartbeat finds the job gone."""
+
+    def __init__(self, stop_after=None):
+        self.checks, self.stop_after = 0, stop_after
+
     def started(self, upload):
         pass
 
     def ended(self, upload):
         pass
+
+    def check(self):
+        self.checks += 1
+        if self.stop_after is not None and self.checks > self.stop_after:
+            raise LeaseLost("j")
 
 
 @pytest.fixture
@@ -190,6 +201,49 @@ def test_a_pull_whose_source_is_gone_is_a_configuration_failure(patient, device,
         JheBackend(Clock()).deliver(j, spool_with(condition(1)), Progress())
     assert e.value.cause is FailureCause.CONFIGURATION
     assert not FhirAuxResource.objects.exists()
+
+
+def test_a_lost_lease_stops_the_import_before_the_next_resource(patient, device, fhir_source):
+    spool = spool_with(condition(1), condition(2), condition(3))
+    with pytest.raises(LeaseLost):
+        JheBackend(Clock()).deliver(pull(patient, device, fhir_source), spool, Progress(stop_after=2))
+    rows = FhirAuxResource.objects.filter(fhir_source=fhir_source)
+    assert rows.count() == 2  # two of the four resources; nothing after the lease was lost
+    assert not any(r.ref_indexed for r in rows)  # and no reference pass
+
+
+def test_a_lease_lost_after_the_last_resource_skips_the_reference_pass(patient, device, fhir_source):
+    with pytest.raises(LeaseLost):
+        JheBackend(Clock()).deliver(
+            pull(patient, device, fhir_source), spool_with(condition(1)), Progress(stop_after=2)
+        )
+    rows = FhirAuxResource.objects.filter(fhir_source=fhir_source)
+    assert rows.count() == 2 and not any(r.ref_indexed for r in rows)
+
+
+def test_a_patient_deleted_during_delivery_stops_the_import(module, ehr, patient, device, fhir_source, consented):
+    """The heartbeat cancels the lease when it finds the job row gone; the delivery stops at the
+    next resource and the run ends as a deleted job, with nothing more written."""
+    j = module.jobs.create(pull(patient, device, fhir_source, token_expires_at=timezone.now() + timedelta(hours=1)))
+    assert module.jobs.claim(j.id, "w", timedelta(minutes=10))
+    lease = Lease(job_id=j.id, worker="w")
+    written = []
+
+    def import_then_lose_the_job(resource_type, body, context):
+        written.append(resource_type)
+        PatientAccessJob.objects.filter(id=j.id).delete()
+        lease.cancel()  # what the heartbeat does when it finds the row gone
+        return real_import(resource_type, body, context)
+
+    from core.patient_access.backends import jhe
+
+    real_import = jhe.import_r4_resource
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(jhe, "import_r4_resource", import_then_lose_the_job)
+        with pytest.raises(JobGone):
+            run_job(lease, module.deps)
+    assert written == ["Patient"]  # the EHR fixture returns the Patient and no Observations
+    assert FhirAuxResource.objects.filter(fhir_source=fhir_source).count() == 1
 
 
 # --- consent, identity, the directory -------------------------------------------------------

@@ -235,6 +235,12 @@ class DeliveryProgress(Protocol):
         """The upload completed or was aborted: nothing is left to clean up."""
         ...
 
+    def check(self) -> None:
+        """Raises `LeaseLost` once this worker no longer owns the job, as when the job was deleted
+        with its patient. A destination that writes many records calls it between them, so it stops
+        writing for a job that is gone instead of finishing the whole pull first."""
+        ...
+
 
 class DeliveryFailed(Exception):
     """A backend could not store the pull. `cause` says why, for the operator; the message is

@@ -2,12 +2,20 @@
 endpoint uses, as the patient's own user, under the pull's FhirSource.
 
 Each resource is its own write (no surrounding transaction, as for the endpoint); a repeated
-delivery is safe, since the import refreshes a record already stored. A resource the import
+delivery is safe, since the import refreshes a record already stored in the general store. An
+OMH / IEEE 1752-coded Observation would go to the mapped Observation model instead, which always
+creates, but one from a hospital names the hospital's patient and no JHE device, so the import
+rejects it every time and nothing is stored to duplicate. A resource the import
 rejects is counted and the pull goes on; a store that cannot be written at all (the import
 raises `django.db.Error` for that, rather than rejecting) is a delivery failure, retried.
 Nothing is stripped: embedded document content is stored as it arrives. After
 the last resource the reference pass runs for the source, so references between the stored
 records point at their JHE copies. No document content is downloaded for this backend.
+
+The lease is checked before every resource and before the reference pass (`progress.check()`),
+so a pull whose job was deleted, with its patient say, stops writing within one heartbeat of the
+delete rather than after the whole import. Until the heartbeat finds the job gone, writes go on:
+a patient delete in that window can still fail on the foreign key and need running again.
 """
 
 from __future__ import annotations
@@ -56,6 +64,7 @@ class JheBackend:
         try:
             for resource_type in resource_types(job, spool.index()):
                 for resource in spool.iter_type(resource_type):
+                    progress.check()
                     result = import_r4_resource(resource_type, resource, context)
                     match result:
                         case Imported(created=True):
@@ -67,6 +76,7 @@ class JheBackend:
                         case Rejected(status=status, code=code):
                             rejected[resource_type] += 1
                             rejected_statuses[(resource_type, status, code)] += 1
+            progress.check()
             references = index_fhir_source_refs(fhir_source)
         except DatabaseFault as e:  # django.db.Error: InterfaceError is beside DatabaseError, not under it
             raise DeliveryFailed(FailureCause.STORAGE_BACKEND, type(e).__name__) from e
