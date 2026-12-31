@@ -42,7 +42,13 @@ async def list_studies(*, base_url: str) -> list[StudyMeta]:
 async def get_study_metadata(*, study_id: str, base_url: str) -> StudyMeta | None:
     """Metadata for one study; None if not found or not authorized."""
     async with JheClient(base_url) as client:
-        data = await client.admin_get(f"studies/{study_id}", treat_404_as_none=True)
+        try:
+            data = await client.admin_get(f"studies/{study_id}", treat_404_as_none=True)
+        except JheClientError as exc:
+            # JHE answers 403 for a study that does not exist as well as one the caller cannot see
+            if exc.status == 403:
+                return None
+            raise
         return StudyMeta.from_admin(data) if data is not None else None
 
 

@@ -253,3 +253,15 @@ async def test_list_organizations_drops_the_root_placeholder(auth, fake_client):
         {"organization_id": "2", "name": "Lab", "type": "laboratory", "part_of": "1", "role": "manager"},
         {"organization_id": "1", "name": "Uni", "type": "edu", "part_of": None, "role": None},
     ]
+
+
+async def test_get_study_metadata_403_is_none(auth, fake_client):
+    fake_client.admin_get.side_effect = JheClientError(403, "not authorized")
+    assert await get_study_metadata(study_id="999", base_url="http://jhe") is None
+
+
+@pytest.mark.asyncio
+async def test_get_study_metadata_other_errors_raise(auth, fake_client):
+    fake_client.admin_get.side_effect = JheClientError(500, "boom")
+    with pytest.raises(JheClientError):
+        await get_study_metadata(study_id="5", base_url="http://jhe")

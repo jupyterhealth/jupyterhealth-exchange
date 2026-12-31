@@ -62,7 +62,8 @@ async def count_study_observations(
 
         async def _count(patient_id: str) -> int:
             async with sem:
-                params = build_observation_params(patient_id=patient_id, start=start, end=end)
+                # study_id too: without it the count is everything the patient has, in any study
+                params = build_observation_params(patient_id=patient_id, study_id=study_id, start=start, end=end)
                 return await count_observations(client, {**params, **code})
 
         results = await asyncio.gather(*(_count(p.patient_id) for p in patients))
