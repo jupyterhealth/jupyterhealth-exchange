@@ -167,6 +167,8 @@ class InviteCodeFormTests(TestCase):
 
         form = UserRegistrationForm(
             data={
+                "first_name": "Alice",
+                "last_name": "Smith",
                 "email": "newuser@example.com",
                 "password": "securepass123",
                 "joincode": "db_invite_code",
