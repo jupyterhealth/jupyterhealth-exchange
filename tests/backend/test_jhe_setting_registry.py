@@ -19,6 +19,7 @@ from core.admin import JheSettingAdmin
 from core.jhe_settings_specs import CORE_SETTINGS
 from core.management.commands.seed import Command as SeedCommand
 from core.models import JheSetting
+from core.patient_access.settings import SPECS as PATIENT_ACCESS_SETTINGS
 from core.services import jhe_settings
 from core.services.jhe_settings import (
     SettingSpec,
@@ -84,8 +85,10 @@ def even_registered(monkeypatch):
 
 
 def test_core_declares_its_keys():
-    assert apps.get_app_config("core").jhe_settings == CORE_SETTINGS
+    # Its own, and the server-side EHR pull's (core/patient_access/settings.py), which live in this app.
+    assert apps.get_app_config("core").jhe_settings == CORE_SETTINGS + PATIENT_ACCESS_SETTINGS
     assert {spec.key for spec in CORE_SETTINGS} == {EXPIRATION_DAYS, REDEMPTION_WINDOW_HOURS}
+    assert all(spec.key.startswith("patient_access.") for spec in PATIENT_ACCESS_SETTINGS)
     assert {spec.key for spec in CORE_SETTINGS} <= set(registered_settings())
 
 

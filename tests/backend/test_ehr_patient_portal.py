@@ -140,4 +140,4 @@ def test_rename_migration_is_idempotent(db):
 
     assert get_application_model().objects.filter(name="EHR Patient Portal").count() == 1
     assert DataSource.objects.filter(name="EHR Patient Portal").count() == 1
-    assert ClientDataSource.objects.count() == 1
+    assert ClientDataSource.objects.filter(data_source__name="EHR Patient Portal").count() == 1

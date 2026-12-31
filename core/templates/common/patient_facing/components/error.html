@@ -9,11 +9,14 @@
       </div>
     </div>
     <div class="pf-actions">
+      {{! where retrying cannot help (noRetry), only Back }}
+      {{#unless noRetry}}
       {{#if retryHref}}
       <a class="pf-btn" href="{{retryHref}}">{{retryLabel}}</a>
       {{else}}
       <a class="pf-btn" href="#" onclick="pfRetry(); return false;">{{retryLabel}}</a>
       {{/if}}
+      {{/unless}}
       <a class="pf-btn pf-btn--ghost" href="{{backHref}}">Back</a>
     </div>
   </div>

@@ -42,6 +42,9 @@ class Progress:
     def ended(self, upload):
         self.events.append(("ended", upload))
 
+    def check(self):
+        pass
+
 
 def pieces(total: int, size: int = 1024 * 1024):
     block = os.urandom(size)

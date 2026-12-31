@@ -33,7 +33,7 @@ def add_codes(apps, schema_editor):
 
 class Migration(migrations.Migration):
     dependencies = [
-        ("core", "0053_ehrvendor_sign_in_settings"),
+        ("core", "0055_uscdi_patient_access_client"),
     ]
 
     operations = [

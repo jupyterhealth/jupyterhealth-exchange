@@ -1,75 +1,18 @@
 import logging
 
-from django.db.models import Q
 from django.shortcuts import render
 from django.urls import reverse
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
-from core.models import OW_USER_ID_SYSTEM, EhrBrandLocation, EhrVendor, PatientIdentifier
+from core.models import OW_USER_ID_SYSTEM, EhrVendor, PatientIdentifier
+from core.services.ehr_locations import DEFAULT_LIMIT, search_locations
 from core.views.patient_facing import patient_facing_config
 
 logger = logging.getLogger(__name__)
 
 EHR_PATIENT_PORTAL_CLIENT_NAME = "EHR Patient Portal"
-BRANDS_DEFAULT_LIMIT = 25
-BRANDS_MAX_LIMIT = 100
-
-# Full state/territory name (lowercase) -> USPS abbreviation, so the free-text `q` search in brands_search can match either ("Wisconsin" or "WI") against EhrBrandLocation.state.
-US_STATES = {
-    "alabama": "AL",
-    "alaska": "AK",
-    "arizona": "AZ",
-    "arkansas": "AR",
-    "california": "CA",
-    "colorado": "CO",
-    "connecticut": "CT",
-    "delaware": "DE",
-    "district of columbia": "DC",
-    "florida": "FL",
-    "georgia": "GA",
-    "hawaii": "HI",
-    "idaho": "ID",
-    "illinois": "IL",
-    "indiana": "IN",
-    "iowa": "IA",
-    "kansas": "KS",
-    "kentucky": "KY",
-    "louisiana": "LA",
-    "maine": "ME",
-    "maryland": "MD",
-    "massachusetts": "MA",
-    "michigan": "MI",
-    "minnesota": "MN",
-    "mississippi": "MS",
-    "missouri": "MO",
-    "montana": "MT",
-    "nebraska": "NE",
-    "nevada": "NV",
-    "new hampshire": "NH",
-    "new jersey": "NJ",
-    "new mexico": "NM",
-    "new york": "NY",
-    "north carolina": "NC",
-    "north dakota": "ND",
-    "ohio": "OH",
-    "oklahoma": "OK",
-    "oregon": "OR",
-    "pennsylvania": "PA",
-    "rhode island": "RI",
-    "south carolina": "SC",
-    "south dakota": "SD",
-    "tennessee": "TN",
-    "texas": "TX",
-    "utah": "UT",
-    "vermont": "VT",
-    "virginia": "VA",
-    "washington": "WA",
-    "west virginia": "WV",
-    "wisconsin": "WI",
-    "wyoming": "WY",
-}
 
 
 def _config():
@@ -98,40 +41,22 @@ def ehr_patient_portal_callback(request):
 
 def _parse_limit(raw):
     try:
-        limit = int(raw)
+        return int(raw)
     except (TypeError, ValueError):
-        return BRANDS_DEFAULT_LIMIT
-    return max(1, min(limit, BRANDS_MAX_LIMIT))
+        return DEFAULT_LIMIT
 
 
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def brands_search(request):
     """GET /api/v1/ehr-patient-portal/brands?q=&state=&postal=&limit= -- searches facilities by name/city/brand (`q`) and state/postal; each result carries the brand's fhir_base_url (the SMART `iss`) plus its vendor's ehr_client_id, supported_scopes and sign-in settings, everything the browser needs to authorize."""
-    qs = EhrBrandLocation.objects.select_related("brand__vendor")
-
-    q = (request.query_params.get("q") or "").strip()
-    if q:
-        # Also match state by full name or abbreviation and by ZIP prefix, so "WI", "Wisconsin" and "53593" all find a facility, not just its name/city/brand.
-        state_filter = Q(state__iexact=q)
-        if q.lower() in US_STATES:
-            state_filter |= Q(state__iexact=US_STATES[q.lower()])
-        qs = qs.filter(
-            Q(name__icontains=q)
-            | Q(city__icontains=q)
-            | Q(brand__name__icontains=q)
-            | state_filter
-            | Q(postal_code__istartswith=q)
-        )
-    state = (request.query_params.get("state") or "").strip()
-    if state:
-        qs = qs.filter(state__iexact=state)
-    postal = (request.query_params.get("postal") or "").strip()
-    if postal:
-        qs = qs.filter(postal_code__istartswith=postal)
-
-    limit = _parse_limit(request.query_params.get("limit"))
-    qs = qs.order_by("brand__name", "name")[:limit]
+    params = request.query_params
+    found = search_locations(
+        q=params.get("q") or "",
+        state=params.get("state") or "",
+        postal=params.get("postal") or "",
+        limit=_parse_limit(params.get("limit")),
+    )
 
     results = [
         {
@@ -149,7 +74,7 @@ def brands_search(request):
             "skip_type_checklist": loc.brand.vendor.skip_type_checklist,
             "extra_scopes": loc.brand.vendor.extra_scopes,
         }
-        for loc in qs
+        for loc in found
     ]
     return Response({"results": results})
 

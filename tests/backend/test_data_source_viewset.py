@@ -5,8 +5,8 @@ from .utils import Code, fetch_paginated
 
 def test_list_data_sources(api_client, device):
     data_sources = fetch_paginated(api_client, "/api/v1/data_sources")
-    assert len(data_sources) == 1
-    assert data_sources[0]["id"] == device.id
+    # Migration 0055 adds the USCDI Patient Access data source to every database.
+    assert [d["id"] for d in data_sources if d["name"] != "USCDI Patient Access"] == [device.id]
 
 
 def test_get_data_source(api_client, device):
@@ -63,12 +63,14 @@ def test_get_all_scopes(api_client, device, hr_study):
     r = api_client.get("/api/v1/data_sources/all_scopes")
     assert r.status_code == 200, r.text
     scopes = r.json()
-    # The study's code, plus the three codes migration 0054 adds to every database.
+    # The study's code, the three codes migration 0056 adds to every database, and the "*" scope
+    # of the USCDI Patient Access data source from migration 0055.
     assert {scope["codingCode"] for scope in scopes} == {
         Code.HeartRate.value,
         "omh:heart-rate:3.0",
         "omh:oxygen-saturation:3.0",
         "omh:respiratory-rate:3.0",
+        "*",
     }
 
 

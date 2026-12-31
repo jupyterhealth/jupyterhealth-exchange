@@ -16,6 +16,7 @@ from patient_access.core.flow import (
     exchange_code,
     start_upstream_auth,
 )
+from patient_access.core.interfaces import state_sha256
 from patient_access.core.models import DeliveryStatus, OutcomeStatus
 from patient_access.core.smart import clear_discovery_cache
 from patient_access.core.source_settings import ScopeVersion
@@ -64,13 +65,15 @@ def launch(attempts, clock, settings=None):
 
 def test_launch_returns_an_authorize_url_and_records_the_attempt():
     clock, attempts = Clock(), MemoryAttemptStore(Clock())
-    url = launch(attempts, clock)
+    auth = launch(attempts, clock)
+    url = auth.authorize_url
     q = parse_qs(urlparse(url).query)
     assert url.startswith(AUTHORIZE)
     assert q["client_id"] == ["client-1"] and q["aud"] == [ISS] and q["code_challenge_method"] == ["S256"]
     assert q["scope"][0].split() == ["openid", "fhirUser", "launch/patient", "patient/Observation.read"]
     (attempt,) = attempts.attempts.values()
-    assert q["state"] == [attempt.state]
+    # The store holds the state's SHA-256 as its key and the attempt without the state.
+    assert list(attempts.attempts) == [state_sha256(q["state"][0])] and attempt.state == ""
     assert attempt.scopes_declined == ("patient/Condition.read",)
     assert attempt.expires_at == clock() + timedelta(minutes=10)
     assert (attempt.patient_id, attempt.data_source_id, attempt.callback_cookie_sha256) == (40001, 3, COOKIE_SHA256)
@@ -84,7 +87,7 @@ def test_a_v2_registration_spells_requested_and_declined_scopes_alike():
         update={"registration": base.registration.model_copy(update={"scope_version": ScopeVersion.V2})}
     )
     clock, attempts = Clock(), MemoryAttemptStore(Clock())
-    url = launch(attempts, clock, settings=v2)
+    url = launch(attempts, clock, settings=v2).authorize_url
     assert parse_qs(urlparse(url).query)["scope"][0].split()[-1] == "patient/Observation.rs"
     (attempt,) = attempts.attempts.values()
     assert attempt.scopes_declined == ("patient/Condition.rs",)
@@ -106,15 +109,13 @@ def test_a_refused_discovery_is_a_sign_in_failure_logged_with_the_endpoint_and_s
 def test_begin_callback_is_single_use_and_expires():
     clock = Clock()
     attempts = MemoryAttemptStore(clock)
-    launch(attempts, clock)
-    state = next(iter(attempts.attempts))
+    state = launch(attempts, clock).state
     assert begin_callback(state, attempts).state == state
     with pytest.raises(FlowError) as e:
         begin_callback(state, attempts)  # replayed
     assert e.value.kind is FlowErrorKind.ATTEMPT_INVALID
 
-    launch(attempts, clock)
-    fresh = next(s for s in attempts.attempts if s != state)
+    fresh = launch(attempts, clock).state
     clock.advance(minutes=11)
     with pytest.raises(FlowError):
         begin_callback(fresh, attempts)
@@ -124,8 +125,7 @@ def test_begin_callback_is_single_use_and_expires():
 
 def consumed_attempt(clock):
     attempts = MemoryAttemptStore(clock)
-    launch(attempts, clock)
-    return begin_callback(next(iter(attempts.attempts)), attempts)
+    return begin_callback(launch(attempts, clock).state, attempts)
 
 
 def exchange(attempt, clock, **kwargs):
@@ -256,7 +256,7 @@ def test_the_pkce_challenge_is_s256_of_the_stored_verifier():
     import hashlib
 
     clock, attempts = Clock(), MemoryAttemptStore(Clock())
-    q = parse_qs(urlparse(launch(attempts, clock)).query)
+    q = parse_qs(urlparse(launch(attempts, clock).authorize_url).query)
     (attempt,) = attempts.attempts.values()
     digest = hashlib.sha256(attempt.code_verifier.get_secret_value().encode()).digest()
     assert q["code_challenge"] == [base64.urlsafe_b64encode(digest).rstrip(b"=").decode()]
@@ -268,7 +268,7 @@ def test_an_authorize_endpoint_with_its_own_query_keeps_it(discovery):
         f"{ISS}/.well-known/smart-configuration",
         json={"authorization_endpoint": f"{AUTHORIZE}?tenant=t1", "token_endpoint": TOKEN},
     )
-    url = launch(MemoryAttemptStore(Clock()), Clock())
+    url = launch(MemoryAttemptStore(Clock()), Clock()).authorize_url
     q = parse_qs(urlparse(url).query)
     assert url.count("?") == 1 and q["tenant"] == ["t1"] and q["client_id"] == ["client-1"]
 

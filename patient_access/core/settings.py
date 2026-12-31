@@ -1,8 +1,8 @@
 """Runtime settings the engine reads: the document caps, the S3 destination, the bundle's labels.
 
-The engine never reads a settings store itself. JHE reads its `JheSetting` rows once at the start
-of an attempt and hands the values in, so a bad value fails the attempt in its first second and
-the next attempt picks up a fix.
+The engine never reads a settings store itself. JHE reads its `JheSetting` rows and hands the
+values in: what every pull needs at the start of an attempt, a backend's own settings when a
+delivery to it is attempted. A bad value fails that attempt, and the next one picks up a fix.
 """
 
 from __future__ import annotations
@@ -13,7 +13,6 @@ from typing import Self
 from pydantic import Field, SecretStr, field_validator, model_validator
 
 from .models import Value
-from .vocab import BackendName
 
 DEFAULT_LAYOUT = "{attrs.patient_id}/{attrs.fhir_source_id}"  # the prefix; the pull's own part is appended
 DEFAULT_EXTENSION_BASE_URL = "https://jupyterhealth.org/fhir/StructureDefinition/"
@@ -92,20 +91,13 @@ class BundleSettings(Value):
 
 
 class PatientAccessSettings(Value):
-    """The snapshot a worker reads at the start of an attempt: which backends are on, and what
-    each needs. JHE assembles it from its `JheSetting` rows."""
+    """The snapshot a worker reads at the start of an attempt: what every pull needs, whichever
+    backends it delivers to. JHE assembles it from its `JheSetting` rows.
 
-    backends: tuple[BackendName, ...]  # enabled, in delivery order; at least one
+    Which backends are on is not here: a job records its backends when it is created, and the
+    switches only decide what a new job gets. A backend's own settings (`S3Settings`) are not
+    here either: they are read when a delivery to that backend is attempted, so settings one
+    backend cannot use fail that backend's deliveries and nothing else."""
+
     documents: DocumentCaps = DocumentCaps()
     bundle: BundleSettings = BundleSettings()
-    s3: S3Settings | None = None  # required when S3 is among the backends
-
-    @model_validator(mode="after")
-    def _complete(self) -> Self:
-        if not self.backends:
-            raise ValueError("no storage backend is enabled")
-        if len(set(self.backends)) != len(self.backends):
-            raise ValueError("a backend is listed twice")
-        if BackendName.S3 in self.backends and self.s3 is None:
-            raise ValueError("the S3 backend is enabled but has no settings")
-        return self

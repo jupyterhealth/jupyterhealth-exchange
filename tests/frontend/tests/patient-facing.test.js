@@ -116,6 +116,14 @@ describe("pfApi", () => {
     global.fetch = jest.fn().mockResolvedValue({ ok: false, status: 403, statusText: "Forbidden", json: () => Promise.resolve({ detail: "nope" }) });
     await expect(window.pfApi("GET", "users/profile")).rejects.toThrow("nope");
   });
+
+  test("the error carries the HTTP status; a request with no answer carries none", async () => {
+    global.fetch = jest.fn().mockResolvedValue({ ok: false, status: 404, statusText: "Not Found", json: () => Promise.resolve({ error: "Not found" }) });
+    await expect(window.pfApi("GET", "users/profile")).rejects.toMatchObject({ status: 404, message: "Not found" });
+    global.fetch = jest.fn().mockRejectedValue(new TypeError("Failed to fetch"));
+    const failure = await window.pfApi("GET", "users/profile").catch((e) => e);
+    expect(failure.status).toBeUndefined();
+  });
 });
 
 describe("showFlowError and pfRender", () => {

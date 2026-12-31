@@ -66,7 +66,7 @@ def test_consent_to_old_version_covers_new_version(organization, patient):
     """A patient who consented to 2.0 does not have to re-consent for 3.0 data to be accepted."""
     study = create_study(organization=organization, codes=[HR_2])
     add_patient_to_study(patient, study)
-    # 0054 added the 3.0 code to every database, so an existing deployment has it after migrate.
+    # 0056 added the 3.0 code to every database, so an existing deployment has it after migrate.
     hr_3 = CodeableConcept.objects.get(coding_system=Code.OpenMHealth.value, coding_code=HR_3)
     bp, _ = CodeableConcept.objects.get_or_create(
         coding_system=Code.OpenMHealth.value, coding_code=Code.BloodPressure.value, defaults={"text": "bp"}
