@@ -160,10 +160,8 @@ def build_server(
     async def get_omh_schema(name: str) -> dict | str:
         """Return the full OMH JSON schema for a data type short name or full schema id.
 
-        Known names: blood-glucose, blood-pressure, body-temperature,
-        heart-rate, oxygen-saturation,
-        physical-activity, respiratory-rate, rr-interval,
-        sleep-duration, sleep-episode, step-count.
+        Short names look like 'blood-glucose', 'heart-rate' or 'step-count';
+        an unknown name returns the full list of known ones.
         A short name served by both IEEE and OMH (sleep-episode,
         physical-activity) returns the IEEE schema; pass a full id such as
         'omh:sleep-episode:1.1' for the other one.

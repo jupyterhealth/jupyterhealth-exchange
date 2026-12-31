@@ -69,6 +69,13 @@ async def test_count_study_observations_by_patient(auth, fake_client, monkeypatc
     ]
     result = await count_study_observations(study_id="30006", by_patient=True, base_url="http://jhe")
     assert result == {"40006": 600, "40007": 380}
+    # Each count names the study as well as the patient: a patient's observations
+    # outside this study (other studies, unconsented types) must not be counted.
+    sent = [c.kwargs["params"] for c in fake_client.fhir_get.await_args_list]
+    assert [(p["patient"], p["patient._has:_group:member:_id"]) for p in sent] == [
+        ("40006", "30006"),
+        ("40007", "30006"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -115,5 +122,5 @@ async def test_count_study_observations_by_patient_resolves_once_at_study_level(
     assert sent[0]["patient._has:_group:member:_id"] == "30008" and sent[1]["patient._has:_group:member:_id"] == "30008"
     for per_patient in sent[2:]:
         assert per_patient["code"] == "https://w3id.org/openmhealth|omh:sleep-episode:1.1"
-        assert "patient._has:_group:member:_id" not in per_patient  # per-patient counts stay unscoped, as before
+        assert per_patient["patient._has:_group:member:_id"] == "30008"  # scoped to the study, like the total
     assert [p["patient"] for p in sent[2:]] == ["40006", "40007"]
