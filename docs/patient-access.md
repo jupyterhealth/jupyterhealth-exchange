@@ -105,8 +105,9 @@ Its URLs start with the site's URL by JHE's usual rule: the `site.url` setting w
 value, else `SITE_URL`. That holds for the invitation URL the migration writes
 (`<site>/clients/uscdi-patient-access/?code=CODE`) and for the redirect URI sent to the hospital
 (`<site>/clients/uscdi-patient-access/callback`), which is never taken from the request's Host
-header. If `site.url` changes later, edit the client's invitation URL and re-register the
-redirect URI with each vendor.
+header. When JHE is served below the root of its host, `site.url` includes that path
+(`https://host/jhe`), as for every other URL JHE builds from it. If `site.url` changes later,
+edit the client's invitation URL and re-register the redirect URI with each vendor.
 
 To offer it to patients, in this order:
 

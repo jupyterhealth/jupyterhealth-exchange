@@ -108,7 +108,7 @@ from django.conf import settings
 from django.db import transaction
 from django.http import HttpRequest, HttpResponse
 from django.shortcuts import redirect, render
-from django.urls import reverse
+from django.urls import get_script_prefix, reverse
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET
 from oauth2_provider.models import (
@@ -225,11 +225,17 @@ def _page() -> str:
 
 
 def _redirect_uri() -> str:
-    """The callback's URL as each EHR vendor has it registered: the site's origin by JHE's one
-    rule (the `site.url` setting, else SITE_URL, as the invitation's own redirect URI is built)
-    and the route's path. Never the request's Host header: behind a proxy, or reached by another
-    name, that is not the registered URL, and the hospital refuses the sign-in."""
-    return get_setting("site.url", settings.SITE_URL) + reverse("uscdi-patient-access-callback")
+    """The callback's URL as each EHR vendor has it registered: the site's URL by JHE's one rule
+    (the `site.url` setting, else SITE_URL, as the invitation's own redirect URI is built) and the
+    route's path below it. Never the request's Host header: behind a proxy, or reached by another
+    name, that is not the registered URL, and the hospital refuses the sign-in.
+
+    The site's URL already ends with any path JHE is mounted under: every URL JHE builds from it
+    appends a path from the application's root (`OAUTH2_CALLBACK_PATH`, the invitation links,
+    this client's migration). So the script prefix `reverse` puts on the route is taken off, or
+    a JHE mounted at /jhe/ would send /jhe/jhe/...."""
+    path = reverse("uscdi-patient-access-callback").removeprefix(get_script_prefix())
+    return f"{get_setting('site.url', settings.SITE_URL)}/{path}"
 
 
 def _sha256(value: str) -> str:
@@ -405,6 +411,8 @@ def _launch(request: Request, module: Module, patient: Patient, choice: LaunchRe
     except KeyError:
         return _refused(Reason.NOT_CONFIGURED, 400)
     offered = directory.offered_scopes(vendor_name)
+    if not offered:  # a vendor row with no supported scopes: a sign-in would pull no record type
+        return _refused(Reason.NOT_CONFIGURED, 400)
     if source_settings.type_choice is TypeChoice.EHR:
         chosen = offered  # the vendor's screen asks; our checklist was skipped
     else:
@@ -481,9 +489,16 @@ def _pull_setup(attempt: AuthAttempt) -> PullSetup | Reason:
 
 def _finish(module: Module, attempt: AuthAttempt, token: TokenResponse, setup: PullSetup) -> Job:
     """JHE's records for the pull and the job, in one transaction; the thread starts on commit."""
+    selection = attempt.selection
     with transaction.atomic():
+        # With the facility row gone since the launch, the brand is found by the hospital's FHIR
+        # address instead, and a source created for it is labelled as one made from the row would be.
         fhir_source = register_fhir_source(
-            patient=setup.patient, data_source=setup.data_source, location=setup.location
+            patient=setup.patient,
+            data_source=setup.data_source,
+            location=setup.location,
+            base_url=selection.endpoint.iss,
+            label="" if setup.location else " - ".join(filter(None, [selection.endpoint.vendor, selection.brand.name])),
         ).source
         attach_patient_identifier(setup.patient, attempt.selection.endpoint.iss, token.patient)
         return create_job(

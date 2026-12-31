@@ -393,12 +393,30 @@ def test_the_callback_cookie_is_secure_unless_development_over_http(world, modul
 
 
 def test_under_a_script_prefix_the_cookie_and_the_redirect_uri_agree(world, module_on, ehr):
-    """JHE mounted below the root: the cookie's path comes from the redirect URI actually sent."""
+    """JHE mounted below the root: `site.url` ends with the mount path, as for every URL JHE builds
+    from it, and the redirect URI carries that path once, as the cookie's path does."""
+    set_setting("site.url", "string", f"{SITE}/jhe")
     with override_script_prefix("/jhe/"):
         r = launch(patient_browser(world), world)
     redirect_uri = parse_qs(urlparse(authorize_url(r)).query)["redirect_uri"][0]
     (cookie,) = r.cookies.values()
-    assert urlparse(redirect_uri).path == cookie["path"] == "/jhe" + CALLBACK
+    assert redirect_uri == f"{SITE}/jhe{CALLBACK}"
+    assert cookie["path"] == "/jhe" + CALLBACK
+
+
+def test_under_a_script_prefix_the_invitation_and_the_redirect_uri_share_the_sites_url(world, module_on, ehr):
+    """The migration's invitation link and the launch's redirect URI are both the site's URL and a
+    path from JHE's root, so they agree on where the client's pages are."""
+    migration = importlib.import_module(f"core.migrations.{MIGRATION}")
+    set_setting("site.url", "string", f"{SITE}/jhe")
+    JheClient.objects.filter(application=world["app"]).update(invitation_url="")
+    migration.create_client(django_apps, None)
+    invitation = JheClient.objects.get(application=world["app"]).invitation_url
+    with override_script_prefix("/jhe/"):
+        r = launch(patient_browser(world), world)
+    redirect_uri = parse_qs(urlparse(authorize_url(r)).query)["redirect_uri"][0]
+    assert invitation == f"{SITE}/jhe/clients/uscdi-patient-access/?code=CODE"
+    assert redirect_uri.startswith(invitation.split("?")[0])
 
 
 def test_launch_requests_every_type_when_the_vendors_own_screen_asks(world, module_on, ehr):
@@ -520,6 +538,11 @@ def test_launch_is_a_post(world, module_on, ehr):
         (lambda world: {"location_id": "999999"}, "unknown_selection"),
         (lambda world: {"scopes": []}, "no_types"),
         (lambda world: EhrVendor.objects.update(ehr_client_id=""), "not_configured"),
+        (lambda world: EhrVendor.objects.update(supported_scopes=None), "not_configured"),
+        (
+            lambda world: EhrVendor.objects.update(supported_scopes=None, **EhrVendor.EPIC_DEFAULTS.model_dump()),
+            "not_configured",
+        ),
     ],
     ids=[
         "no consent",
@@ -528,6 +551,8 @@ def test_launch_is_a_post(world, module_on, ehr):
         "unknown facility",
         "nothing ticked",
         "no client id",
+        "no supported scopes",
+        "no supported scopes, the vendor's own screen asks",
     ],
 )
 def test_a_refused_launch_answers_with_a_reason_and_records_nothing(world, module_on, ehr, change, reason):
@@ -786,7 +811,30 @@ def test_a_facility_removed_before_the_callback_still_gets_its_pull(world, modul
     world["location"].delete()
     token_response(ehr)
     assert browser.get(CALLBACK, {"state": state, "code": "c"}).status_code == 302
-    assert PatientAccessJob.objects.count() == 1 and FhirSource.objects.get().ehr_brand_location is None
+    assert PatientAccessJob.objects.count() == 1
+    source = FhirSource.objects.get()
+    assert source.ehr_brand_location is None and source.label == "SMART Sandbox - Example Health"
+
+
+def test_a_facility_removed_before_the_callback_files_the_pull_with_the_patients_source_for_the_brand(
+    world, module_on, ehr
+):
+    """The brand is found by the hospital's FHIR address, so the pull joins the source the patient
+    already has for that hospital, through another of its facilities, rather than a new one."""
+    picked = world["location"]
+    kept = EhrBrandLocation.objects.create(brand=picked.brand, name="Example Hospital", address_text="2 Main St")
+    world["location"] = kept
+    browser, state = launched(world)
+    token_response(ehr)
+    assert browser.get(CALLBACK, {"state": state, "code": "c1"}).status_code == 302
+    existing = FhirSource.objects.get()
+    world["location"] = picked
+    browser, state = launched(world)
+    picked.delete()
+    token_response(ehr)
+    assert browser.get(CALLBACK, {"state": state, "code": "c2"}).status_code == 302
+    assert list(FhirSource.objects.all()) == [existing]
+    assert set(PatientAccessJob.objects.values_list("fhir_source_id", flat=True)) == {existing.id}
 
 
 def test_every_api_answer_of_the_client_is_not_to_be_stored(world, module_on):
