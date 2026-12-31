@@ -127,3 +127,15 @@ def test_jhe_client_error_truncates_long_bodies():
     assert str(err).startswith("JHE 500: xxx")
     short = JheClientError(400, "short body")
     assert short.body == "short body"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path", ["studies/../patients/7", "studies/5?page_size=1", "studies/5#x", "studies/%2e%2e/patients"]
+)
+async def test_path_that_would_reach_another_endpoint_is_refused(auth, path):
+    async with respx.mock() as router:  # no route: a request would fail the test differently
+        async with JheClient("http://jhe") as client:
+            with pytest.raises(ValueError):
+                await client.admin_get(path)
+        assert not router.calls
