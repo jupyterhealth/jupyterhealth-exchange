@@ -16,7 +16,7 @@ from jhe_mcp.auth.token_verifier import JheTokenVerifier
 from jhe_mcp.config import Settings
 from jhe_mcp.fhir.capabilities import get_capabilities
 from jhe_mcp.omh_registry import all_schema_ids, all_short_names, load_schema, schema_ids_for, short_name
-from jhe_mcp.tools import observation_counts, observation_views
+from jhe_mcp.tools import observation_counts, observation_views, records
 from jhe_mcp.tools import patients as patient_tools
 from jhe_mcp.tools import study as study_tools
 
@@ -33,13 +33,18 @@ AUTH_REQUIRED_MSG = (
 SERVER_INSTRUCTIONS = """\
 JupyterHealth Exchange (JHE) MCP server — access to patient-consented health data.
 
-Model: studies contain enrolled patients; patients have observations (measurements)
-encoded as Open mHealth (OMH) bodies. Every tool runs as the authenticated user and
+Model: organizations run studies; studies contain enrolled patients; patients have
+observations (measurements) encoded as Open mHealth (OMH) bodies, and may also have
+clinical records imported from an EHR or a questionnaire (FHIR resources such as
+Condition, MedicationRequest, Encounter, QuestionnaireResponse). Every tool runs as the authenticated user and
 only returns data that user is authorized to see.
 
 Tools by purpose:
-- Studies: get_study_count, list_studies, get_study_metadata, list_study_patients
-- Patients: search_patients, get_patient_demographics, get_patient_date_range
+- Organizations and studies: list_organizations, get_study_count, list_studies,
+  get_study_metadata, list_study_patients
+- Patients: search_patients, get_patient_demographics, get_patient_date_range,
+  get_patient_consents
+- Clinical records: summarize_patient_records, get_patient_records
 - Observations: count_patient_observations, count_study_observations,
   summarize_patient_observations, get_patient_observations
 - OMH schemas: get_omh_schema(name); also browsable as resources at omh://schema/<name>
@@ -67,6 +72,11 @@ Efficient workflows — do NOT dump or page through records just to count or fin
 - "Show me everything" for a patient: start with summarize_patient_observations
   ({truncated, types: {type: {count, earliest, latest}}}) for the overview, then page
   get_patient_observations (slim); fetch verbosity="full" only for specific records.
+- Conditions, medications, encounters, lab results, survey answers and other EHR data
+  are NOT observations: call summarize_patient_records(patient_id) to see which record
+  types the patient has ({resource_type: count}), then
+  get_patient_records(patient_id, resource_type) for the raw FHIR records.
+- Find a patient by an external id (MRN, study id): search_patients(identifier=...).
 - Need a data type's schema: get_omh_schema("blood-glucose"), etc.
 - Unsure whether this JHE instance supports a resource or search param?
   get_server_capabilities returns its CapabilityStatement digest.
@@ -229,20 +239,74 @@ def build_server(
         return d.model_dump() if d else None
 
     @mcp.tool()
+    async def get_patient_consents(patient_id: str) -> dict | str | None:
+        """What a patient has agreed to share, per study.
+
+        Returns {consented_scopes, studies, studies_pending_consent}. A scope is
+        a data type ({code, text}); each study lists its scopes with consented
+        (true/false/null = not yet answered) and consented_time. Null if the
+        patient does not exist or the caller is not authorized.
+        """
+        if auth_msg := await _before():
+            return auth_msg
+        return await study_tools.get_patient_consents(patient_id=patient_id, base_url=base_url)
+
+    @mcp.tool()
+    async def list_organizations() -> list[dict] | str:
+        """Organizations the caller can see: organization_id, name, type, part_of
+        (the parent organization's id) and role (the caller's role there, if any)."""
+        if auth_msg := await _before():
+            return auth_msg
+        return await study_tools.list_organizations(base_url=base_url)
+
+    @mcp.tool()
+    async def summarize_patient_records(patient_id: str) -> dict | str:
+        """Which imported clinical records a patient has: {resource_type: count}.
+
+        Covers records imported from an EHR or a questionnaire (Condition,
+        MedicationRequest, Encounter, QuestionnaireResponse, EHR Observation,
+        ...), not device observations. Types with no records are left out.
+        """
+        if auth_msg := await _before():
+            return auth_msg
+        return await records.summarize_patient_records(patient_id=patient_id, base_url=base_url)
+
+    @mcp.tool()
+    async def get_patient_records(patient_id: str, resource_type: str, limit: int = 50, page: int = 1) -> dict | str:
+        """A page of a patient's imported clinical records of one FHIR resource type.
+
+        resource_type is a FHIR type name such as "Condition", "MedicationRequest",
+        "Encounter", "QuestionnaireResponse" or "Observation" (EHR-sourced
+        observations; device readings come from get_patient_observations).
+        Returns {total, page, page_size, returned, has_more, records}; records
+        are raw FHIR resources, so keep limit small; a page past the end is an
+        error, so follow has_more. Use
+        summarize_patient_records first to see which types the patient has.
+        """
+        if auth_msg := await _before():
+            return auth_msg
+        return await records.get_patient_records(
+            patient_id=patient_id, resource_type=resource_type, limit=limit, page=page, base_url=base_url
+        )
+
+    @mcp.tool()
     async def search_patients(
         name: str | None = None,
         family: str | None = None,
         given: str | None = None,
         birthdate: str | None = None,
+        identifier: str | None = None,
         limit: int = 50,
         page: int = 1,
     ) -> dict | str:
-        """Find patients by name and/or birth date; returns a page of matches.
+        """Find patients by name, birth date and/or identifier; returns a page of matches.
 
         String params are case-insensitive PREFIX matches ("smi" matches
         Smith); a comma ORs values ("smith,jones"), so don't pass "Last, First"
         as one value. `name` matches family or given. `birthdate` is YYYY-MM-DD
-        with an optional ge/le/gt/lt prefix (bare = exact day). At least one
+        with an optional ge/le/gt/lt prefix (bare = exact day). `identifier` is
+        an exact match on the value of an external id such as an MRN (the
+        id's system is not checked; no comma OR). At least one
         criterion is required. Returns {total, page, page_size, returned,
         has_more, patients}; each patient has patient_id, given_name,
         family_name, birth_date, phone, email. limit is capped at 1000;
@@ -256,6 +320,7 @@ def build_server(
             family=family,
             given=given,
             birthdate=birthdate,
+            identifier=identifier,
             limit=limit,
             page=page,
             base_url=base_url,

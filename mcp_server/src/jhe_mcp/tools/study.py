@@ -61,3 +61,60 @@ async def get_patient_demographics(*, patient_id: str, base_url: str) -> Demogra
     async with JheClient(base_url) as client:
         data = await client.admin_get(f"patients/{patient_id}", treat_404_as_none=True)
         return Demographics.from_admin(data) if data is not None else None
+
+
+def _scope(code: dict[str, Any]) -> dict[str, Any]:
+    return {"code": code.get("codingCode"), "text": code.get("text")}
+
+
+async def get_patient_consents(*, patient_id: str, base_url: str) -> dict[str, Any] | None:
+    """What a patient has agreed to share, per study; None if not found or not authorized."""
+    async with JheClient(base_url) as client:
+        try:
+            data = await client.admin_get(f"patients/{patient_id}/consents", treat_404_as_none=True)
+        except JheClientError as exc:
+            # JHE answers 403 for a patient outside the caller's organizations
+            if exc.status == 403:
+                return None
+            raise
+    if data is None:
+        return None
+
+    def study(item: dict[str, Any], scopes_key: str) -> dict[str, Any]:
+        return {
+            "study_id": str(item["id"]),
+            "name": item.get("name"),
+            "scopes": [
+                {
+                    **_scope(s.get("code") or {}),
+                    "consented": s.get("consented"),
+                    "consented_time": s.get("consentedTime"),
+                }
+                for s in item.get(scopes_key, [])
+            ],
+        }
+
+    return {
+        "consented_scopes": [_scope(code) for code in data.get("consolidatedConsentedScopes", [])],
+        "studies": [study(item, "scopeConsents") for item in data.get("studies", [])],
+        "studies_pending_consent": [
+            study(item, "pendingScopeConsents") for item in data.get("studiesPendingConsent", [])
+        ],
+    }
+
+
+async def list_organizations(*, base_url: str) -> list[dict[str, Any]]:
+    """Organizations the caller can see, with the caller's role in each."""
+    async with JheClient(base_url) as client:
+        items = await _admin_get_all(client, "organizations")
+    return [
+        {
+            "organization_id": str(item["id"]),
+            "name": item.get("name"),
+            "type": item.get("type"),
+            "part_of": str(item["partOf"]) if item.get("partOf") else None,
+            "role": item.get("currentUserRole"),
+        }
+        for item in items
+        if item.get("type") != "root"  # JHE's placeholder parent of every top-level organization
+    ]

@@ -83,8 +83,9 @@ Set both or neither. With only one set, the server refuses to start. The JHE con
 
 The MCP server exposes the following tools to LLM clients. Every tool runs as the authenticated user and only returns data that user is authorized to see. See the [Tools section in the docs](https://jupyterhealth.github.io/software-documentation/jhe/mcp-server#tools) for full descriptions.
 
-- **Studies:** `get_study_count`, `list_studies`, `get_study_metadata`, `list_study_patients`
-- **Patients:** `search_patients`, `get_patient_demographics`, `get_patient_date_range`
+- **Organizations and studies:** `list_organizations`, `get_study_count`, `list_studies`, `get_study_metadata`, `list_study_patients`
+- **Patients:** `search_patients` (by name, birth date or identifier), `get_patient_demographics`, `get_patient_date_range`, `get_patient_consents`
+- **Clinical records:** `summarize_patient_records`, `get_patient_records` (records imported from an EHR or a questionnaire, as raw FHIR, for any resource type the instance serves: `Condition`, `MedicationRequest`, `Encounter`, `QuestionnaireResponse`, EHR `Observation`, ...)
 - **Observations:** `count_patient_observations`, `count_study_observations`, `summarize_patient_observations`, `get_patient_observations`
 - **OMH schemas:** `get_omh_schema` (schemas are also browsable as resources at `omh://schema/<name>`)
 - **Capabilities:** `get_server_capabilities` (digest of the instance's `/FHIR/R5/metadata`)

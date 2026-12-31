@@ -23,6 +23,7 @@ def build_patient_params(
     family: str | None = None,
     given: str | None = None,
     birthdate: str | None = None,
+    identifier: str | None = None,
 ) -> dict[str, Any]:
     """FHIR Patient search params. String params are case-insensitive prefix matches.
 
@@ -40,7 +41,12 @@ def build_patient_params(
     family = family.strip() if family else None
     given = given.strip() if given else None
     birthdate = birthdate.strip() if birthdate else None
+    # Token form "system|value" or a bare value; JHE matches on the value alone
+    identifier = identifier.rpartition("|")[2].strip() if identifier else None
     params: dict[str, Any] = {}
+    if identifier:
+        # JHE ignores a bare value (and so matches every patient); the token form is what filters
+        params["identifier"] = f"|{identifier}"
     if name:
         params["name"] = name
     if family:
@@ -59,7 +65,7 @@ def build_patient_params(
             ) from None
         params["birthdate"] = birthdate
     if not params:
-        raise ValueError("Provide at least one of: name, family, given, birthdate.")
+        raise ValueError("Provide at least one of: name, family, given, birthdate, identifier.")
     return params
 
 
@@ -69,6 +75,7 @@ async def search_patients(
     family: str | None = None,
     given: str | None = None,
     birthdate: str | None = None,
+    identifier: str | None = None,
     limit: int = 50,
     page: int = 1,
     base_url: str,
@@ -77,7 +84,7 @@ async def search_patients(
 
     ``limit`` is clamped to 1..MAX_PAGE_SIZE (the server's page-size cap).
     """
-    params = build_patient_params(name=name, family=family, given=given, birthdate=birthdate)
+    params = build_patient_params(name=name, family=family, given=given, birthdate=birthdate, identifier=identifier)
     check_search_support(await get_capabilities(base_url), "Patient", params.keys())
     page_size, page = clamp_paging(limit, page)
     async with JheClient(base_url) as client:

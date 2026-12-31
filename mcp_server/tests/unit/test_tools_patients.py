@@ -181,3 +181,21 @@ async def test_search_patients_has_more_false_when_page_consumes_total(auth, fak
     result = await search_patients(family="n", limit=2, page=1, base_url="http://jhe")
     assert result["returned"] == 2
     assert result["has_more"] is False
+
+
+@pytest.mark.asyncio
+async def test_search_patients_identifier_is_sent_as_a_token(auth, fake_client):
+    # JHE ignores a bare identifier value and would return every visible patient
+    fake_client.fhir_get.return_value = {"total": 0}
+    await search_patients(identifier=" MRN-1 ", base_url="http://jhe")
+    await search_patients(identifier="urn:mrn| MRN-1", base_url="http://jhe")
+    sent = [c.kwargs["params"]["identifier"] for c in fake_client.fhir_get.await_args_list]
+    assert sent == ["|MRN-1", "|MRN-1"]  # JHE matches on the value alone
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identifier", ["|", "urn:mrn|", " | "])
+async def test_search_patients_identifier_without_a_value_is_not_a_criterion(auth, fake_client, identifier):
+    with pytest.raises(ValueError):
+        await search_patients(identifier=identifier, base_url="http://jhe")
+    fake_client.fhir_get.assert_not_awaited()
