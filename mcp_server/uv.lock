@@ -344,7 +344,7 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.140.13,<1" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "mcp", specifier = ">=1.29.0,<1.31" },
-    { name = "omh-shim", specifier = ">=2.0.0,<3" },
+    { name = "omh-shim", specifier = ">=2.0.0,<4" },
     { name = "pydantic", specifier = ">=2.13,<3" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.1.1" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=1.4.0" },
@@ -408,15 +408,15 @@ wheels = [
 
 [[package]]
 name = "omh-shim"
-version = "2.2.0"
+version = "3.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jsonschema" },
     { name = "referencing" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9f/36/7e0cfa6fe4f52abd8621d2843469ffbce15944a4880ed157a0604ee03044/omh_shim-2.2.0.tar.gz", hash = "sha256:ab1d69df7608a276dd7c3684f184c2934e76c2e2f6d12e61f34b0c45f3fc2149", size = 59512, upload-time = "2026-11-11T22:30:57.329Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/9c/39/b750ff5f629ed6ea65058954e7ba9ee50015b2130d8b6976d33dbbbaf4eb/omh_shim-3.0.0.tar.gz", hash = "sha256:008775facb56668e5f99658319807d4d5a9e0d17940dbc0efeacb453e84079dc", size = 60677, upload-time = "2026-12-31T17:55:37.435Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/10/74/e0d5fc2563ebb73b7ac01afb3366a93767c0136769ee09b1c472dc1acaf2/omh_shim-2.2.0-py3-none-any.whl", hash = "sha256:21da81972f162a70e97df990c1fae8dbcb7f7e9a839395bc74bc3e3875cb70b3", size = 71592, upload-time = "2026-11-11T22:30:55.907Z" },
+    { url = "https://files.pythonhosted.org/packages/3a/d7/6f24055e2e9f69c0b5136bf982f9716d74be92d55f26f0665cb8d18be897/omh_shim-3.0.0-py3-none-any.whl", hash = "sha256:46b5a7e167faf8589fca68f0c5a8af0818e57d9d0758ade5d26c92fc0c82ce61", size = 75057, upload-time = "2026-12-31T17:55:36.18Z" },
 ]
 
 [[package]]

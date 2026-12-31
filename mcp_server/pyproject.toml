@@ -21,7 +21,7 @@ dependencies = [
     # tests/unit/test_omh_registry.py drift guard; 2.0.0 resolves IEEE first
     # (sleep_duration -> ieee:total-sleep-time:1.0, matching the seed since #777).
     # Capped below the next major so a converter remap cannot land automatically.
-    "omh-shim>=2.0.0,<3",
+    "omh-shim>=2.0.0,<4",
     "cryptography>=50.0.0,<51",
 ]
 
