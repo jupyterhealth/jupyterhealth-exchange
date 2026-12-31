@@ -4,9 +4,11 @@ import pytest
 from jhe_mcp.auth.context import AuthContext, set_current_auth
 from jhe_mcp.fhir.client import JheClientError
 from jhe_mcp.tools.study import (
+    get_patient_consents,
     get_patient_demographics,
     get_study_count,
     get_study_metadata,
+    list_organizations,
     list_studies,
     list_study_patients,
 )
@@ -200,3 +202,54 @@ async def test_get_patient_demographics(auth, fake_client):
     assert d is not None
     assert d.given_name == "Sam"
     fake_client.admin_get.assert_awaited_once_with("patients/7", treat_404_as_none=True)
+
+
+@pytest.mark.asyncio
+async def test_get_patient_consents_slims_scopes_per_study(auth, fake_client):
+    code = {"id": 5, "codingSystem": "https://w3id.org/openmhealth", "codingCode": "omh:heart-rate:2.0", "text": "HR"}
+    fake_client.admin_get.return_value = {
+        "patient": {"id": 7, "telecomEmail": "sam@example.com"},
+        "consolidatedConsentedScopes": [code],
+        "studies": [
+            {"id": 3, "name": "S", "scopeConsents": [{"code": code, "consented": True, "consentedTime": "2026-01-02"}]}
+        ],
+        "studiesPendingConsent": [
+            {"id": 4, "name": "P", "pendingScopeConsents": [{"code": code, "consented": None, "consentedTime": None}]}
+        ],
+    }
+    scope = {"code": "omh:heart-rate:2.0", "text": "HR"}
+    assert await get_patient_consents(patient_id="7", base_url="http://jhe") == {
+        "consented_scopes": [scope],
+        "studies": [
+            {"study_id": "3", "name": "S", "scopes": [{**scope, "consented": True, "consented_time": "2026-01-02"}]}
+        ],
+        "studies_pending_consent": [
+            {"study_id": "4", "name": "P", "scopes": [{**scope, "consented": None, "consented_time": None}]}
+        ],
+    }
+    fake_client.admin_get.assert_awaited_once_with("patients/7/consents", treat_404_as_none=True)
+
+
+@pytest.mark.asyncio
+async def test_get_patient_consents_unauthorized_is_none_other_errors_raise(auth, fake_client):
+    fake_client.admin_get.side_effect = JheClientError(403, "not authorized")
+    assert await get_patient_consents(patient_id="7", base_url="http://jhe") is None
+    fake_client.admin_get.side_effect = JheClientError(500, "boom")
+    with pytest.raises(JheClientError):
+        await get_patient_consents(patient_id="7", base_url="http://jhe")
+
+
+@pytest.mark.asyncio
+async def test_list_organizations_drops_the_root_placeholder(auth, fake_client):
+    fake_client.admin_get.return_value = {
+        "next": None,
+        "results": [
+            {"id": 0, "name": "ROOT", "type": "root", "partOf": None, "currentUserRole": None},
+            {"id": 2, "name": "Lab", "type": "laboratory", "partOf": 1, "currentUserRole": "manager"},
+            {"id": 1, "name": "Uni", "type": "edu", "partOf": 0, "currentUserRole": None},
+        ],
+    }
+    assert await list_organizations(base_url="http://jhe") == [
+        {"organization_id": "2", "name": "Lab", "type": "laboratory", "part_of": "1", "role": "manager"},
+        {"organization_id": "1", "name": "Uni", "type": "edu", "part_of": None, "role": None},
+    ]

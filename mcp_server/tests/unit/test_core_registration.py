@@ -23,6 +23,10 @@ async def test_observation_tools_registered(monkeypatch):
         "get_patient_date_range",
         "search_patients",
         "get_server_capabilities",
+        "get_patient_records",
+        "summarize_patient_records",
+        "get_patient_consents",
+        "list_organizations",
     } <= names
 
 
