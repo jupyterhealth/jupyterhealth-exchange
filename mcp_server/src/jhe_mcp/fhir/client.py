@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import Any
 
 import httpx
@@ -136,6 +137,10 @@ class JheClient:
     ) -> Any:
         if self._client is None:
             raise RuntimeError("JheClient must be used as async context manager")
+        # Tools put caller-supplied ids into the path. "../", "?" or "#" in one would send the
+        # request to a different JHE endpoint than the tool meant to call.
+        if not re.fullmatch(r"[A-Za-z0-9/_-]+", path):
+            raise ValueError(f"invalid id in JHE path: {path!r}")
         # Prefer the SDK's per-request token (HTTP resource-server mode): it is
         # verified per request and reflects the *current* caller, not whoever
         # initialized the session. Fall back to the stdio contextvar.
