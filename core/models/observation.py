@@ -15,7 +15,7 @@ from core.fhir.effective_time_frame import extract_effective_time_frame
 from core.fhir.scope import authorize_practitioner_scope, resolve_fhir_user
 from core.utils import code_to_schema, validate_with_registry
 
-from .codeable_concept import CodeableConcept
+from .codeable_concept import CodeableConcept, measure_prefix
 from .data_source import DataSource
 from .patient import Patient
 from .practitioner import Practitioner
@@ -31,9 +31,19 @@ def _coding_filter(coding_pairs):
         if system:
             pair &= Q(codeable_concept__coding_system=system)
         if code:
-            pair &= Q(codeable_concept__coding_code=code)
+            # Any version of the same measure: a search for omh:heart-rate:2.0 also returns 3.0.
+            prefix = measure_prefix(code)
+            if prefix:
+                pair &= Q(codeable_concept__coding_code__startswith=prefix)
+            else:
+                pair &= Q(codeable_concept__coding_code=code)
         condition |= pair
     return condition
+
+
+def _study_scope_codes(study_id):
+    # The codes a study may see: the scopes it requested, in any schema version of each measure.
+    return CodeableConcept.same_measure(CodeableConcept.objects.filter(studyscoperequest__study_id=study_id))
 
 
 # Observation per record: https://stackoverflow.com/a/61484800 (author worked at ONC)
@@ -117,7 +127,7 @@ class Observation(models.Model):
         if study_id:
             qs = qs.filter(
                 subject_patient__studypatient__study_id=study_id,
-                codeable_concept__studyscoperequest__study_id=study_id,
+                codeable_concept__in=_study_scope_codes(study_id),
             )
         if patient_id:
             qs = qs.filter(subject_patient_id=patient_id)
@@ -184,7 +194,7 @@ class Observation(models.Model):
             if study_id:
                 qs = qs.filter(
                     subject_patient__studypatient__study_id=study_id,
-                    codeable_concept__studyscoperequest__study_id=study_id,
+                    codeable_concept__in=_study_scope_codes(study_id),
                 )
             if patient_id:
                 qs = qs.filter(subject_patient_id=patient_id)
@@ -394,9 +404,7 @@ class Observation(models.Model):
         if codeable_concept is None:
             raise BadRequest(f"Code not found: system={coding.system} code={coding.code}")  # TBD: move to view
 
-        if require_consent and codeable_concept.id not in [
-            scope.id for scope in user_patient.consolidated_consented_scopes()
-        ]:
+        if require_consent and not user_patient.consent_covered_scopes().filter(pk=codeable_concept.pk).exists():
             raise PermissionDenied(
                 f"Observation data with coding_system={codeable_concept.coding_system}"
                 f" coding_code={codeable_concept.coding_code} has not been consented for any studies by this Patient."

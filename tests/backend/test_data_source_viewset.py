@@ -63,8 +63,15 @@ def test_get_all_scopes(api_client, device, hr_study):
     r = api_client.get("/api/v1/data_sources/all_scopes")
     assert r.status_code == 200, r.text
     scopes = r.json()
-    # The "*" scope is the USCDI Patient Access data source's, from migration 0055.
-    assert [s["codingCode"] for s in scopes if s["codingCode"] != "*"] == [Code.HeartRate.value]
+    # The study's code, the three codes migration 0056 adds to every database, and the "*" scope
+    # of the USCDI Patient Access data source from migration 0055.
+    assert {scope["codingCode"] for scope in scopes} == {
+        Code.HeartRate.value,
+        "omh:heart-rate:3.0",
+        "omh:oxygen-saturation:3.0",
+        "omh:respiratory-rate:3.0",
+        "*",
+    }
 
 
 def test_supported_scopes(api_client, superuser, device):

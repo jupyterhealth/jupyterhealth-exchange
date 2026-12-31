@@ -73,7 +73,7 @@ from django.core.management.base import BaseCommand
 from django.db import IntegrityError, transaction
 from django.db.models.functions import Coalesce
 from django.utils import timezone
-from omh_shim import convert
+from omh_shim import SCHEMA_IDS, convert
 
 from core.models import (
     OW_USER_ID_SYSTEM,
@@ -94,15 +94,17 @@ DEFAULT_POLL_WINDOW_DAYS = 1
 DEFAULT_SLEEP_LOOKBACK_DAYS = 7
 PAGE_LIMIT = 100
 MAX_PAGES = 200
-HEART_RATE_CODE = "omh:heart-rate:2.0"
+# Taken from omh-shim, not hard-coded: these are the ids convert() stamps on what it emits,
+# and they change with the omh-shim version (2.x emits 2.0, 3.x emits 3.0).
+HEART_RATE_CODE = SCHEMA_IDS["heart_rate"]
 BLOOD_GLUCOSE_CODE = "omh:blood-glucose:4.0"
 
 OW_TYPE_TO_CODE = {
     "heart_rate": HEART_RATE_CODE,
     "resting_heart_rate": HEART_RATE_CODE,
     "blood_glucose": BLOOD_GLUCOSE_CODE,
-    "oxygen_saturation": "omh:oxygen-saturation:2.0",
-    "respiratory_rate": "omh:respiratory-rate:2.0",
+    "oxygen_saturation": SCHEMA_IDS["oxygen_saturation"],
+    "respiratory_rate": SCHEMA_IDS["respiratory_rate"],
     "body_weight": "omh:body-weight:3.0",
     "body_height": "omh:body-height:2.0",
     "sleep_episode": "ieee:sleep-episode:1.0",
@@ -312,7 +314,7 @@ class Command(BaseCommand):
             patient = getattr(user, "patient_profile", None)
             if patient is None:
                 continue
-            consented_codes = {s.coding_code for s in patient.consolidated_consented_scopes()}
+            consented_codes = set(patient.consent_covered_scopes().values_list("coding_code", flat=True))
             polled = {t: c for t, c in codes.items() if c.coding_code in consented_codes}
             if not polled:
                 continue
@@ -539,7 +541,8 @@ class Command(BaseCommand):
         last_obs = (
             Observation.objects.filter(
                 subject_patient=patient,
-                codeable_concept=code,
+                # Any version of the measure, so a schema version change does not reset the watermark.
+                codeable_concept__in=CodeableConcept.same_measure([code]),
                 identifiers__system=system,
             )
             .annotate(sample_time=sample_time)
@@ -582,6 +585,7 @@ class Command(BaseCommand):
                     if existing.omh_data.get("body") == omh_record.get("body"):
                         return False
                     existing.omh_data = omh_record
+                    existing.codeable_concept = code
                     existing.save()
                     return False
 

@@ -1181,7 +1181,7 @@ requires-dist = [
     { name = "gunicorn" },
     { name = "ipython" },
     { name = "jsonschema" },
-    { name = "omh-shim", specifier = "==2.2.0" },
+    { name = "omh-shim", specifier = ">=2.2.0,<3" },
     { name = "psycopg2-binary" },
     { name = "pydantic" },
     { name = "pyhumps" },

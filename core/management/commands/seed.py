@@ -299,6 +299,10 @@ class Command(BaseCommand):
             (omh, "omh:oxygen-saturation:2.0", "Oxygen saturation (OMH)"),
             (omh, "omh:respiratory-rate:2.0", "Respiratory rate (OMH)"),
             (omh, "omh:rr-interval:1.0", "RR Interval (OMH)"),
+            # Open mHealth's versions rebuilt on the IEEE 1752 utility schemas; omh-shim 3.x emits these.
+            (omh, "omh:heart-rate:3.0", "Heart Rate (OMH 3.0)"),
+            (omh, "omh:oxygen-saturation:3.0", "Oxygen saturation (OMH 3.0)"),
+            (omh, "omh:respiratory-rate:3.0", "Respiratory rate (OMH 3.0)"),
             (omh, "omh:body-weight:3.0", "Body weight (OMH)"),
             (omh, "omh:body-height:2.0", "Body height (OMH)"),
             (omh, "omh:forced-vital-capacity:1.0", "Forced vital capacity (OMH)"),
@@ -328,9 +332,9 @@ class Command(BaseCommand):
 
     def seed_data_sources(self):
         data_sources = [
-            ("CareX", "personal_device", ["omh:blood-pressure:4.0", "omh:heart-rate:2.0"]),
+            ("CareX", "personal_device", ["omh:blood-pressure:4.0", "omh:heart-rate:2.0", "omh:heart-rate:3.0"]),
             ("Dexcom Stelo", "personal_device", ["omh:blood-glucose:4.0"]),
-            ("iHealth", "personal_device", ["omh:body-temperature:4.0", "omh:heart-rate:2.0"]),
+            ("iHealth", "personal_device", ["omh:body-temperature:4.0", "omh:heart-rate:2.0", "omh:heart-rate:3.0"]),
             (
                 "Oura",
                 "personal_device",
@@ -338,6 +342,9 @@ class Command(BaseCommand):
                     "omh:heart-rate:2.0",
                     "omh:oxygen-saturation:2.0",
                     "omh:respiratory-rate:2.0",
+                    "omh:heart-rate:3.0",
+                    "omh:oxygen-saturation:3.0",
+                    "omh:respiratory-rate:3.0",
                     "omh:body-weight:3.0",
                     "omh:body-height:2.0",
                     "ieee:sleep-episode:1.0",

@@ -11,6 +11,7 @@ from jhe_mcp.fhir.observation_query import (
     iter_all_observations,
     resolve_observation_params,
 )
+from omh_shim import SCHEMA_IDS
 
 _IEEE_SLEEP = "https://w3id.org/ieee1752|ieee:sleep-episode:1.0"
 _OMH_SLEEP = "https://w3id.org/openmhealth|omh:sleep-episode:1.1"
@@ -106,7 +107,7 @@ async def test_resolve_params_all_zero_keeps_first_candidate():
 async def test_resolve_params_unambiguous_name_costs_no_request():
     client = AsyncMock()
     params = await resolve_observation_params(client, patient_id="7", data_type="heart-rate")
-    assert params["code"] == "https://w3id.org/openmhealth|omh:heart-rate:2.0"
+    assert params["code"] == f"https://w3id.org/openmhealth|{SCHEMA_IDS['heart_rate']}"
     client.fhir_get.assert_not_awaited()
 
 

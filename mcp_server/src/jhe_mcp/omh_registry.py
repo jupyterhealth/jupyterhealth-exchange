@@ -43,9 +43,12 @@ def schema_ids_for(data_type: str) -> list[str]:
 
 
 def candidate_codes(data_type: str) -> list[str]:
-    # One code per schema, IEEE-first, for the count probe in resolve_observation_params:
+    # One code per system, IEEE-first, for the count probe in resolve_observation_params:
     # an ambiguous short name resolves to the one system that holds data, not the union of both.
-    return [f"{_coding_system(sid)}|{sid}" for sid in schema_ids_for(data_type)]
+    # JHE answers a search for one schema version of a measure with every version of it, so two
+    # versions in one namespace are one candidate (the last sorted id stands for the measure).
+    per_namespace = {sid.split(":", 1)[0]: sid for sid in schema_ids_for(data_type)}
+    return [f"{_coding_system(sid)}|{sid}" for sid in sorted(per_namespace.values())]
 
 
 def lookup_code(data_type: str) -> str | None:
@@ -58,4 +61,4 @@ def all_short_names() -> list[str]:
 
 def known_data_types() -> list[str]:
     # Short names, then the full ids of any short name that spans more than one system
-    return all_short_names() + sorted(sid for sid in all_schema_ids() if len(schema_ids_for(short_name(sid))) > 1)
+    return all_short_names() + sorted(sid for sid in all_schema_ids() if len(candidate_codes(short_name(sid))) > 1)

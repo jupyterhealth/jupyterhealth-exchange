@@ -65,8 +65,6 @@ jobs:
       DB_PASSWORD: postgres
       API_PORT: 8000
       OW_URL: http://localhost:8000
-      # Must match the omh-shim pin in JHE's pyproject.toml.
-      OMH_SHIM_VERSION: "2.2.0"
     steps:
       # When called from another repo, a bare checkout would fetch the CALLER,
       # not JHE, and tests/contract/ would be missing. job.workflow_repository /
@@ -126,7 +124,11 @@ jobs:
           grep -E '^OW_(USER_ID|API_KEY)=' /tmp/seed.out >> "${GITHUB_ENV}"
 
       - name: Install contract harness dependencies
-        run: pip install "omh-shim==${OMH_SHIM_VERSION}" requests pytest
+        # The omh-shim version JHE installs, read from uv.lock so the two cannot drift.
+        run: |
+          set -euo pipefail
+          OMH_SHIM_VERSION=$(python -c "import tomllib; print(next(p['version'] for p in tomllib.load(open('uv.lock', 'rb'))['package'] if p['name'] == 'omh-shim'))")
+          pip install "omh-shim==${OMH_SHIM_VERSION}" requests pytest
 
       - name: Run OW->JHE contract test
         run: |
