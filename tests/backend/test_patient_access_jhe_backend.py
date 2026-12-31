@@ -75,8 +75,8 @@ def consented(patient, device, organization):
     """A study using the data source, to which the patient consented its scope."""
     study = Study.objects.create(name="Lifespan", description="", organization=organization)
     StudyDataSource.objects.create(study=study, data_source=device)
-    concept = CodeableConcept.objects.create(
-        coding_system="http://hl7.org/fhir/resource-types", coding_code="*", text="All FHIR Resources"
+    concept, _ = CodeableConcept.objects.get_or_create(
+        coding_system="http://hl7.org/fhir/resource-types", coding_code="*", defaults={"text": "All FHIR Resources"}
     )
     DataSourceSupportedScope.objects.create(data_source=device, scope_code=concept)
     study_patient = StudyPatient.objects.create(study=study, patient=patient)

@@ -40,6 +40,15 @@ function getStoredToken() {
   }
 }
 
+// A client's sign-out forgets the token.
+function clearStoredToken() {
+  try {
+    sessionStorage.removeItem(PF_TOKEN_KEY);
+  } catch (e) {
+    // sessionStorage unavailable: nothing was stored
+  }
+}
+
 // Exchange an authorization code for an access token; null on failure.
 async function exchangeCodeForToken(clientId, code, codeVerifier, redirectUri) {
   const payload = {
@@ -135,6 +144,8 @@ async function pfErrorText(response) {
 }
 
 // Bearer-authenticated JSON request against /api/v1/; resolves to the parsed body (null for 204), throws on error.
+// The error's `status` is the HTTP status, so a caller can tell a dead token (401) from a missing
+// record (404) without reading the message. A request that got no answer throws without one.
 async function pfApi(method, path, body) {
   const headers = { Authorization: `Bearer ${getStoredToken()}`, "Cache-Control": "no-cache" };
   if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -143,7 +154,11 @@ async function pfApi(method, path, body) {
     headers: headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  if (!response.ok) throw new Error(await pfErrorText(response));
+  if (!response.ok) {
+    const error = new Error(await pfErrorText(response));
+    error.status = response.status;
+    throw error;
+  }
   if (response.status === 204) return null;
   return await response.json();
 }
@@ -156,6 +171,7 @@ function showFlowError(title, message, actions) {
     message: message,
     retryLabel: actions.retryLabel || "Try again",
     retryHref: actions.retryHref || null,
+    noRetry: Boolean(actions.noRetry), // where retrying cannot help, only Back (opt-in; default unchanged)
     backHref: PATIENT_FACING_CONFIG.pageUrl,
   });
 }
@@ -552,6 +568,7 @@ if (typeof window !== "undefined") {
   window.pfClient = pfClient;
   window.storeToken = storeToken;
   window.getStoredToken = getStoredToken;
+  window.clearStoredToken = clearStoredToken;
   window.exchangeCodeForToken = exchangeCodeForToken;
   window.pfRedeemInvitation = pfRedeemInvitation;
   window.pfRouteAndParams = pfRouteAndParams;
@@ -567,6 +584,7 @@ if (typeof window !== "undefined") {
   window.renderError = renderError;
   window.patientApp = patientApp;
   window.PF_ROUTES = PF_ROUTES;
+  window.PF_ROUTE_TITLES = PF_ROUTE_TITLES;
   window.pfPatientLabel = pfPatientLabel;
   window.pfUniqueSorted = pfUniqueSorted;
   window.pfSources = pfSources;

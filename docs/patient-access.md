@@ -90,6 +90,69 @@ After changing the settings:
 reads them as a new pull would, names the backends that are on, and when S3 is on dry-renders the
 key layout and probes the bucket (a zero-byte marker under `_probe/`, written and deleted).
 
+## The patient's page
+
+The client is `/clients/uscdi-patient-access/`: a patient-facing page on the same shell as the
+EHR Patient Portal. Migration 0055 creates its rows on every install, whether or not the pull is
+on: the OAuth application and `JheClient` "USCDI Patient Access" (a public client), the
+`patient_app` data source of the same name scoped to every FHIR resource type (`*`), and the
+link between them. They are matched by name and created only when missing, so an install that
+made them by hand keeps its rows; the one change to an existing row is that a blank invitation
+URL is filled in. So the client is listed on every install, and it works only once the pull is
+on: until then the page says `Not available`, and its API starts no pull and lists nothing.
+
+Its URLs start with the site's URL by JHE's usual rule: the `site.url` setting when it has a
+value, else `SITE_URL`. That holds for the invitation URL the migration writes
+(`<site>/clients/uscdi-patient-access/?code=CODE`) and for the redirect URI sent to the hospital
+(`<site>/clients/uscdi-patient-access/callback`), which is never taken from the request's Host
+header. If `site.url` changes later, edit the client's invitation URL and re-register the
+redirect URI with each vendor.
+
+To offer it to patients, in this order:
+
+1. Turn the pull on: `PATIENT_ACCESS_ENABLED`, the encryption keys and the working directory
+   ("Turning it on" above).
+2. Choose the storage backends (the `patient_access.` settings above), then run
+   `python manage.py patient_access_check`.
+3. With each EHR vendor, register `<site>/clients/uscdi-patient-access/callback` as a redirect
+   URI, and put the client id the vendor issued on the vendor's row (`ehr_client_id`).
+4. For each study: add the client, add its data source, and request the `*` scope.
+5. Invite the patients.
+
+A patient then opens the invitation link, picks their hospital, ticks the record types (unless
+the vendor's own screen asks), signs in at the hospital, and watches the pull's status.
+
+What the server holds to:
+
+- **The API is the client's own.** Every API route of the page (the hospital search, the
+  launch, the pulls, sign-out) accepts only a token JHE issued to this client's OAuth
+  application, which the invitation's token is. Another app's token for the same patient is
+  refused with 403 `wrong_client`. Sign-out works with the pull off too, so a page left open
+  can still revoke its token.
+- **A pull that cannot be delivered is not started.** A launch is refused, before the patient
+  is sent to the hospital, while no storage backend is on, or while S3 is on and its settings
+  cannot be read (no bucket, or a rule across its keys broken): such a pull would download the
+  record and then fail its delivery. The log line names the setting, and `patient_access_check`
+  refuses the same things.
+- **The hospital's code is spent last.** When the patient comes back, JHE reads again what may
+  have changed since the launch (the data source, the patient's consent, the backends, the
+  vendor's client id) and only then exchanges the code. A patient who stopped sharing in the
+  meantime, or a backend switched off, ends the sign-in with no token asked for.
+- **Nothing is cached.** Every response of the page and its API is `Cache-Control: no-store`.
+
+What the page shows:
+
+- **Status.** The page polls the pull every two seconds while its tab is showing, not at all
+  while it is hidden. The pull does not depend on the page: after thirty minutes, or when the
+  page cannot reach JHE, it says so in fixed words and offers to check again. Text from the
+  server is never shown.
+- **A failed pull** is worded by why it failed and by whether any of it was delivered. Every
+  backend on a pull is required, so a pull to two backends can fail with one of them holding
+  it; the page then says some of the records were sent, never that nothing was.
+- **Manage** lists each connected hospital with how its latest pull went: sent (with the count
+  and the date), sending now, or not finished, with a way to connect again. It reads the
+  patient's twenty newest pulls; a hospital with none among them is listed as connected.
+
 ## The sweep
 
 A pull runs in a thread of the web process right after the patient returns from the hospital,

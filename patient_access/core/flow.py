@@ -1,11 +1,11 @@
 """Phase 3 as plain functions over values; JHE's views are thin adapters.
 
-The launch is one step. The callback is three, which the view composes with its own checks in
-between:
+The launch is one step, answering an `UpstreamAuth`: the authorize URL and the attempt's state.
+The callback is three, which the view composes with its own checks in between:
 
     attempt = begin_callback(state, attempts)            consumes the attempt (single use)
-        view: this browser launched the attempt (a cookie set at launch), else stop (the code is
-        unspent)
+        view: this browser launched the attempt (a cookie set at launch), and a pull can still
+        be created and delivered, else stop (the code is unspent)
     token = exchange_code(attempt, code=..., ...)        the only call to the EHR
         view, in one transaction with the next step: its own records for the pull (the
         FhirSource), and the job's participant
@@ -33,7 +33,7 @@ from pydantic import SecretStr
 
 from .interfaces import AuthAttemptStore, JobDispatcher, JobStore
 from .log import log
-from .models import AuthAttempt, Credentials, Delivery, Job, Participant, Selection, Source, TokenResponse
+from .models import AuthAttempt, Credentials, Delivery, Job, Participant, Selection, Source, TokenResponse, Value
 from .puller import plan_outcomes
 from .smart import ATTEMPT_TTL, SmartError, authorize_url, discover, exchange, pkce_pair
 from .source_settings import SourceSettings
@@ -56,6 +56,15 @@ class FlowError(Exception):
         self.kind = kind
 
 
+class UpstreamAuth(Value):
+    """A launch's answer: where to send the browser, and the state of the attempt just recorded.
+    The state is in the URL too; it is given here so that a caller keying something of its own
+    on the attempt (a cookie, say) does not parse it back out."""
+
+    authorize_url: str
+    state: str
+
+
 def start_upstream_auth(
     *,
     patient_id: int,
@@ -70,9 +79,9 @@ def start_upstream_auth(
     http: requests.Session,
     clock: Callable[[], datetime],
     allow_http: bool = False,
-) -> str:
-    """Discover, record the attempt, return the authorize URL to send the browser to.
-    `allow_http`: accept an http authorize endpoint (development only)."""
+) -> UpstreamAuth:
+    """Discover, record the attempt, return the authorize URL to send the browser to and the
+    attempt's state. `allow_http`: accept an http authorize endpoint (development only)."""
     endpoint = selection.endpoint
     try:
         config = discover(endpoint.iss, http, settings.fetch.timeout_seconds, allow_http)
@@ -111,7 +120,9 @@ def start_upstream_auth(
         " ".join(attempt.scopes),
         " ".join(attempt.scopes_declined),
     )
-    return authorize_url(config, settings.registration, attempt, challenge)
+    return UpstreamAuth(
+        authorize_url=authorize_url(config, settings.registration, attempt, challenge), state=attempt.state
+    )
 
 
 def begin_callback(state: str, attempts: AuthAttemptStore) -> AuthAttempt:

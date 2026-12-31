@@ -63,14 +63,10 @@ def launch(attempts, clock, settings=None):
     )
 
 
-def state_of(url):
-    """The state the launch put in the authorize URL: the only place it exists outside the browser."""
-    return parse_qs(urlparse(url).query)["state"][0]
-
-
 def test_launch_returns_an_authorize_url_and_records_the_attempt():
     clock, attempts = Clock(), MemoryAttemptStore(Clock())
-    url = launch(attempts, clock)
+    auth = launch(attempts, clock)
+    url = auth.authorize_url
     q = parse_qs(urlparse(url).query)
     assert url.startswith(AUTHORIZE)
     assert q["client_id"] == ["client-1"] and q["aud"] == [ISS] and q["code_challenge_method"] == ["S256"]
@@ -91,7 +87,7 @@ def test_a_v2_registration_spells_requested_and_declined_scopes_alike():
         update={"registration": base.registration.model_copy(update={"scope_version": ScopeVersion.V2})}
     )
     clock, attempts = Clock(), MemoryAttemptStore(Clock())
-    url = launch(attempts, clock, settings=v2)
+    url = launch(attempts, clock, settings=v2).authorize_url
     assert parse_qs(urlparse(url).query)["scope"][0].split()[-1] == "patient/Observation.rs"
     (attempt,) = attempts.attempts.values()
     assert attempt.scopes_declined == ("patient/Condition.rs",)
@@ -113,13 +109,13 @@ def test_a_refused_discovery_is_a_sign_in_failure_logged_with_the_endpoint_and_s
 def test_begin_callback_is_single_use_and_expires():
     clock = Clock()
     attempts = MemoryAttemptStore(clock)
-    state = state_of(launch(attempts, clock))
+    state = launch(attempts, clock).state
     assert begin_callback(state, attempts).state == state
     with pytest.raises(FlowError) as e:
         begin_callback(state, attempts)  # replayed
     assert e.value.kind is FlowErrorKind.ATTEMPT_INVALID
 
-    fresh = state_of(launch(attempts, clock))
+    fresh = launch(attempts, clock).state
     clock.advance(minutes=11)
     with pytest.raises(FlowError):
         begin_callback(fresh, attempts)
@@ -129,7 +125,7 @@ def test_begin_callback_is_single_use_and_expires():
 
 def consumed_attempt(clock):
     attempts = MemoryAttemptStore(clock)
-    return begin_callback(state_of(launch(attempts, clock)), attempts)
+    return begin_callback(launch(attempts, clock).state, attempts)
 
 
 def exchange(attempt, clock, **kwargs):
@@ -260,7 +256,7 @@ def test_the_pkce_challenge_is_s256_of_the_stored_verifier():
     import hashlib
 
     clock, attempts = Clock(), MemoryAttemptStore(Clock())
-    q = parse_qs(urlparse(launch(attempts, clock)).query)
+    q = parse_qs(urlparse(launch(attempts, clock).authorize_url).query)
     (attempt,) = attempts.attempts.values()
     digest = hashlib.sha256(attempt.code_verifier.get_secret_value().encode()).digest()
     assert q["code_challenge"] == [base64.urlsafe_b64encode(digest).rstrip(b"=").decode()]
@@ -272,7 +268,7 @@ def test_an_authorize_endpoint_with_its_own_query_keeps_it(discovery):
         f"{ISS}/.well-known/smart-configuration",
         json={"authorization_endpoint": f"{AUTHORIZE}?tenant=t1", "token_endpoint": TOKEN},
     )
-    url = launch(MemoryAttemptStore(Clock()), Clock())
+    url = launch(MemoryAttemptStore(Clock()), Clock()).authorize_url
     q = parse_qs(urlparse(url).query)
     assert url.count("?") == 1 and q["tenant"] == ["t1"] and q["client_id"] == ["client-1"]
 
