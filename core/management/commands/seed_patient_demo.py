@@ -58,15 +58,13 @@ def existing_demo_observations(patient):
 
 
 def build_observation(patient, concept, data_source, omh_data):
-    observation = Observation(
+    return Observation(
         subject_patient=patient,
         codeable_concept=concept,
         data_source=data_source,
         status="final",
         omh_data=omh_data,
     )
-    observation._sync_effective_time_frame()
-    return observation
 
 
 class Command(BaseCommand):

@@ -47,7 +47,19 @@ def _study_scope_codes(study_id):
 
 
 # Observation per record: https://stackoverflow.com/a/61484800 (author worked at ONC)
+class ObservationQuerySet(models.QuerySet):
+    def bulk_create(self, objs, *args, **kwargs):
+        # bulk_create skips save(), which is what fills the effective_* columns the FHIR `date`
+        # search and `_sort` read; without this, bulk-inserted rows match no date filter.
+        objs = list(objs)
+        for observation in objs:
+            observation._sync_effective_time_frame()
+        return super().bulk_create(objs, *args, **kwargs)
+
+
 class Observation(models.Model):
+    objects = ObservationQuerySet.as_manager()
+
     subject_patient = models.ForeignKey("Patient", on_delete=models.CASCADE)
     # The Django Observation model holds OMH / IEEE 1752 observations only (code system
     # https://w3id.org/openmhealth or https://w3id.org/ieee1752 -- the two schema namespaces are
