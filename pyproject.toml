@@ -28,7 +28,7 @@ dependencies = [
     "boto3",
     # A range, capped below the next major: uv.lock holds the exact version that is installed,
     # and an omh-shim major release changes the schema ids it emits, so that stays a deliberate edit.
-    "omh-shim>=2.2.0,<3",
+    "omh-shim>=2.2.0,<4",
     # The patient access pull's working directory encrypts with cryptography's Fernet and
     # Cobblestone; a direct dependency rather than one that arrives through pyjwt[crypto].
     "cryptography>=50",
