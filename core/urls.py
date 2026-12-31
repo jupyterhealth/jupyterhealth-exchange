@@ -6,7 +6,7 @@ from rest_framework.routers import DefaultRouter
 from core.fhir.config import FHIR_VERSION
 
 from . import views
-from .views import common, ehr_patient_portal, ow
+from .views import common, ehr_patient_portal, ow, uscdi_patient_access
 from .views.fhir import FHIRResourceView, capability_statement, smart_configuration
 from .views.fhir_import import FHIRImportView
 
@@ -116,6 +116,28 @@ urlpatterns = [
         "api/v1/ehr-patient-portal/identifier",
         ehr_patient_portal.save_patient_identifier,
         name="ehr-patient-portal-identifier",
+    ),
+    # USCDI Patient Access: the server-side counterpart of the EHR Patient Portal (RFC #861). Its
+    # callback path is registered as a redirect URI with each EHR vendor; the api/v1 routes are
+    # JHE's own.
+    path("clients/uscdi-patient-access/", uscdi_patient_access.connect, name="uscdi-patient-access-connect"),
+    path(
+        "clients/uscdi-patient-access/callback",
+        uscdi_patient_access.callback,
+        name="uscdi-patient-access-callback",
+    ),
+    path("api/v1/uscdi-patient-access/launch", uscdi_patient_access.launch, name="uscdi-patient-access-launch"),
+    path("api/v1/uscdi-patient-access/brands", uscdi_patient_access.brands, name="uscdi-patient-access-brands"),
+    path("api/v1/uscdi-patient-access/jobs", uscdi_patient_access.jobs, name="uscdi-patient-access-jobs"),
+    path(
+        "api/v1/uscdi-patient-access/jobs/<str:job_id>",
+        uscdi_patient_access.job,
+        name="uscdi-patient-access-job",
+    ),
+    path(
+        "api/v1/uscdi-patient-access/sign-out",
+        uscdi_patient_access.sign_out,
+        name="uscdi-patient-access-sign-out",
     ),
     # OW API proxy endpoints
     path("api/v1/ow/users", ow.create_ow_user, name="ow-create-user"),

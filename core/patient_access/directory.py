@@ -52,14 +52,20 @@ def selection_for(location: EhrBrandLocation) -> Selection:
     )
 
 
+def location(selection_id: str) -> EhrBrandLocation | None:
+    """The facility row a picker id refers to, with its brand and vendor, or None: the id names
+    nothing, or the row has been removed since the id was handed out."""
+    if not selection_id.isdigit():
+        return None
+    return EhrBrandLocation.objects.select_related("brand__vendor").filter(id=int(selection_id)).first()
+
+
 def selection(selection_id: str) -> Selection:
     """The selection a picker id refers to. Raises KeyError when unknown."""
-    if not selection_id.isdigit():
+    row = location(selection_id)
+    if row is None:
         raise KeyError(selection_id)
-    location = EhrBrandLocation.objects.select_related("brand__vendor").filter(id=int(selection_id)).first()
-    if location is None:
-        raise KeyError(selection_id)
-    return selection_for(location)
+    return selection_for(row)
 
 
 def type_choice_of(row: EhrVendor | None) -> TypeChoice:
