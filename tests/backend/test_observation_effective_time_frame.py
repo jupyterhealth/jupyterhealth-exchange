@@ -5,10 +5,12 @@ time_interval form populates effective_period_start/end (-> FHIR effectivePeriod
 remains the source of truth; the columns are a derived, indexed projection kept in sync on save.
 """
 
+import importlib
 from copy import deepcopy
 from datetime import UTC, datetime
 
 import pytest
+from django.apps import apps as django_apps
 
 from core.fhir.config import get_resource_mapping
 from core.fhir.effective_time_frame import extract_effective_time_frame
@@ -93,6 +95,12 @@ def test_malformed_yields_all_none(omh_data):
     assert extract_effective_time_frame(omh_data or {}) == (None, None, None)
 
 
+@pytest.mark.parametrize("duration", [{"unit": "d", "value": 1e12}, {"unit": "yr", "value": "nan"}])
+def test_out_of_range_duration_drops_the_end_instead_of_raising(duration):
+    time_frame = {"time_interval": {"start_date_time": "2026-07-18T09:00:00Z", "duration": duration}}
+    assert extract_effective_time_frame(_omh(time_frame)) == (None, _dt(2026, 7, 18, 9), None)
+
+
 # --- model sync + FHIR rendering --------------------------------------------------------
 
 
@@ -151,3 +159,32 @@ def test_save_keeps_columns_in_sync(db, patient):
     assert observation.effective_date_time is None
     assert observation.effective_period_start == _dt(2026, 7, 18, 9)
     assert observation.effective_period_end == _dt(2026, 7, 18, 10)
+
+
+def _heart_rate(patient):
+    code = "omh:heart-rate:2.0"
+    concept = CodeableConcept.objects.create(coding_system="https://w3id.org/openmhealth", coding_code=code, text=code)
+    payload = generate_observation_value_attachment_data(code)
+    return Observation(subject_patient=patient, codeable_concept=concept, omh_data=payload)
+
+
+def test_bulk_create_keeps_columns_in_sync(db, patient):
+    # bulk_create never calls save(); without the queryset's sync these rows match no FHIR `date`
+    # filter and sort as undated (the Open Wearables sync and the demo seeders insert this way).
+    Observation.objects.filter(pk=None).bulk_create([_heart_rate(patient)])  # via a queryset, not only the manager
+    assert Observation.objects.get().effective_date_time is not None
+
+
+def test_backfill_migration_dates_rows_bulk_created_before_the_sync(db, patient):
+    dated = _heart_rate(patient)
+    dated.save()
+    Observation.objects.filter(pk=dated.pk).update(effective_date_time=None)  # as an old bulk insert left it
+    no_time_frame = Observation.objects.create(subject_patient=patient, omh_data={"body": {}})
+
+    migration = importlib.import_module("core.migrations.0057_backfill_bulk_created_effective_time_frame")
+    migration.backfill(django_apps, None)
+
+    dated.refresh_from_db()
+    no_time_frame.refresh_from_db()
+    assert dated.effective_date_time is not None
+    assert no_time_frame.effective_date_time is None

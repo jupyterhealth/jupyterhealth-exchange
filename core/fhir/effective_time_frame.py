@@ -126,18 +126,18 @@ def _is_duration(duration):
 
 def _shift(anchor, duration, sign):
     """Move ``anchor`` by an OMH duration; ``sign`` is +1 forward, -1 back. Returns None for
-    an unrecognised unit so the caller drops the (unqueryable) bound."""
+    an unrecognised unit or an out-of-range value so the caller drops the (unqueryable) bound."""
     unit = duration.get("unit")
     try:
         value = float(duration.get("value"))
-    except (TypeError, ValueError):
+        if unit in _DURATION_SECONDS:
+            return anchor + timedelta(seconds=sign * value * _DURATION_SECONDS[unit])
+        if unit == "Mo":
+            return _add_months(anchor, sign * int(value))
+        if unit == "yr":
+            return _add_months(anchor, sign * int(value) * 12)
+    except (TypeError, ValueError, OverflowError):  # inf, nan, or past datetime's range
         return None
-    if unit in _DURATION_SECONDS:
-        return anchor + timedelta(seconds=sign * value * _DURATION_SECONDS[unit])
-    if unit == "Mo":
-        return _add_months(anchor, sign * int(value))
-    if unit == "yr":
-        return _add_months(anchor, sign * int(value) * 12)
     return None
 
 
