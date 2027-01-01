@@ -174,7 +174,19 @@ class EhrBrandDetailSerializer(serializers.ModelSerializer):
         return brand_jwks_url(brand.id) if brand.id else None
 
 
-class EhrVendorListSerializer(serializers.ModelSerializer):
+class EhrVendorSettingsMixin:
+    """The check on the USCDI Patient Access query overrides (imported here, not at import time, so
+    loading the serializers does not need the patient_access engine)."""
+
+    def validate_query_overrides(self, value):
+        from core.patient_access.vendor_rows import query_override_errors
+
+        if errors := query_override_errors(value):
+            raise serializers.ValidationError(errors)
+        return value
+
+
+class EhrVendorListSerializer(EhrVendorSettingsMixin, serializers.ModelSerializer):
     # The vendor list (thousands of brands/locations nested under some vendors) is expensive to
     # serialize and unused by the list table, which only shows name/client id/scopes/sign-in
     # settings -- brands are fetched separately, per vendor, by EhrVendorSerializer on the detail view.
@@ -191,6 +203,8 @@ class EhrVendorListSerializer(serializers.ModelSerializer):
             "supported_scopes",
             "skip_type_checklist",
             "extra_scopes",
+            "scope_version",
+            "query_overrides",
             "client_type",
             "jwks_url",
             "last_updated",
@@ -201,7 +215,7 @@ class EhrVendorListSerializer(serializers.ModelSerializer):
         return vendor_jwks_url(vendor.id) if vendor.id else None
 
 
-class EhrVendorSerializer(serializers.ModelSerializer):
+class EhrVendorSerializer(EhrVendorSettingsMixin, serializers.ModelSerializer):
     # name is nullable on the model but required when creating a vendor via the API
     name = serializers.CharField()
     extra_scopes = ExtraScopesField()
@@ -218,6 +232,8 @@ class EhrVendorSerializer(serializers.ModelSerializer):
             "supported_scopes",
             "skip_type_checklist",
             "extra_scopes",
+            "scope_version",
+            "query_overrides",
             "client_type",
             "jwks_url",
             "client_keys",

@@ -410,3 +410,23 @@ def test_a_brand_moved_from_another_vendor_row_is_reported(db, tmp_path):
     out = _command("--file", path, "--vendor", "Other EHR")
     assert EhrBrand.objects.get().vendor.name == "Other EHR"
     assert "1 brand(s) were under another vendor row" in out
+
+
+def test_a_new_smart_sandbox_row_gets_its_documents_override(db):
+    import_brands_bundle(_endpoint_per_organization_bundle(), EhrVendor.SMART_SANDBOX)
+    assert EhrVendor.objects.get().query_overrides == [{"row": "documents", "query": "DocumentReference"}]
+
+
+def test_a_reimport_reports_a_row_whose_scope_version_or_overrides_differ(db):
+    _import_known(_endpoint_per_organization_bundle(), "oracle_health")
+    EhrVendor.objects.update(scope_version="v2")
+    assert _import_known(_endpoint_per_organization_bundle(), "oracle_health")["kept"] == ["Oracle Health Production"]
+    EhrVendor.objects.update(scope_version="v1", query_overrides=[{"row": "documents", "query": "DocumentReference"}])
+    assert _import_known(_endpoint_per_organization_bundle(), "oracle_health")["kept"] == ["Oracle Health Production"]
+    assert EhrVendor.objects.get().scope_version == "v1"  # kept as the operator left it
+
+
+def test_the_smart_sandbox_row_name_is_refused_with_vendor(db, tmp_path):
+    path = _write(tmp_path, _brands(("Acme Clinic", "https://acme.example.org/FHIR/R4/")))
+    with pytest.raises(CommandError, match="built-in settings"):
+        _command("--file", path, "--vendor", "SMART Sandbox")

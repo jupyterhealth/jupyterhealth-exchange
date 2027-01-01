@@ -11,6 +11,8 @@
         <th scope="col">Supported Scopes</th>
         <th scope="col">Skip JHE Checklist</th>
         <th scope="col">Extra Scopes</th>
+        <th scope="col">SMART Scopes</th>
+        <th scope="col">Query Overrides</th>
         <th scope="col">Client Type</th>
       </tr>
     </thead>
@@ -52,6 +54,14 @@
           </td>
           <td>{{#if skipTypeChecklist}}Yes{{else}}No{{/if}}</td>
           <td>{{extraScopes}}</td>
+          <td>{{scopeVersion}}</td>
+          <td>
+            <ul>
+            {{#each queryOverrideLabels}}
+              <li>{{this}}</li>
+            {{/each}}
+            </ul>
+          </td>
           <td>{{clientTypeLabel}}</td>
         </tr>
       {{/ehrVendors}}
@@ -186,7 +196,38 @@
                   <div class="form-text">
                     Scopes requested in addition to <code>openid fhirUser launch/patient</code>, for an
                     EHR whose sign-in or records need more (Epic: <code>profile</code>; Oracle Health:
-                    <code>patient/Binary.read</code>). Separate them with spaces or commas.
+                    <code>patient/Binary.read</code>). Separate them with spaces or commas. Under v2 SMART Scopes,
+                    <code>.read</code> is sent as <code>.rs</code>. USCDI Patient Access only.
+                  </div>
+                </div>
+                <div class="mb-3">
+                  <label for="ehrVendorScopeVersion" class="form-label">SMART Scopes</label>
+                  <select class="form-select" id="ehrVendorScopeVersion">
+                    {{#each ehrVendorRecord.scopeVersionOptions}}
+                      <option value="{{value}}" {{#if selected}}selected{{/if}}>{{label}}</option>
+                    {{/each}}
+                  </select>
+                  <div class="form-text">
+                    The SMART App Launch version the EHR spells its scopes in: v1
+                    <code>patient/Observation.read</code>, v2 <code>patient/Observation.rs</code>. USCDI Patient Access only.
+                  </div>
+                </div>
+                <div class="mb-3">
+                  <label class="form-label">Query Overrides</label>
+                  <div id="ehrVendorQueryOverrides">
+                    {{#each ehrVendorRecord.queryOverrideRows}}
+                      {{> ehrVendorQueryOverrideRow}}
+                    {{/each}}
+                  </div>
+                  <button type="button" class="btn btn-sm btn-outline-secondary" onclick="addEhrVendorQueryOverrideRow()">
+                    Add Override
+                  </button>
+                  <div class="form-text">
+                    Replaces the search JHE runs for one kind of record, for an EHR that answers it differently (eg a
+                    server whose documents carry no category: Documents <code>DocumentReference</code>). The search
+                    is the row's resource type, optionally followed by <code>/$operation</code>, then its parameters,
+                    each named once. A row's built-in fallback searches still run after the override. A row left
+                    blank is dropped. USCDI Patient Access only.
                   </div>
                 </div>
                 <div class="mb-3">
@@ -286,6 +327,23 @@
 <!-- One brand of a vendor, in the EHRs crud modal in place of the vendor form: its fields, its
      confidential client override and JWK Set, and (when viewed) its locations. Opened from the
      vendor's view, and returns there. -->
+<script id="t-ehr-vendor-query-override-row" type="text/template">
+  <div class="ehrVendorQueryOverride border rounded p-2 mb-2">
+    <div class="d-flex gap-2">
+      <select class="form-select form-select-sm ehrVendorQueryOverrideRow" aria-label="Query row" onchange="showEhrVendorQueryDefault(this)">
+        {{#each options}}
+          <option value="{{id}}" data-default="{{query}}" {{#if selected}}selected{{/if}}>{{label}}</option>
+        {{/each}}
+      </select>
+      <button type="button" class="btn btn-sm btn-outline-danger" aria-label="Remove override"
+        onclick="this.closest('.ehrVendorQueryOverride').remove()">Remove</button>
+    </div>
+    <input type="text" class="form-control form-control-sm mt-2 ehrVendorQueryOverrideQuery" aria-label="Replacement search"
+      value="{{query}}" placeholder="Replacement search" />
+    <div class="form-text">Default: <code class="ehrVendorQueryDefault">{{defaultQuery}}</code></div>
+  </div>
+</script>
+
 <script id="t-ehr-brand-modal" type="text/template">
   <div class="modal-header">
     <h1 class="modal-title fs-5">

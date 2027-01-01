@@ -2443,6 +2443,59 @@ function readEhrVendorScopeCheckboxes() {
     .join(" ");
 }
 
+function buildEhrVendorScopeVersionOptions(current) {
+  return Object.entries(CONSTANTS.EHR_SCOPE_VERSIONS).map(([value, label]) => ({
+    value: value,
+    label: label,
+    selected: value === (current || "v1"),
+  }));
+}
+
+// The label for a stored override's row id, for the list table.
+function ehrQueryRowLabel(rowId) {
+  const known = CONSTANTS.EHR_QUERY_ROWS.find((r) => r.id === rowId);
+  return known ? known.label : `${rowId} (unknown row)`;
+}
+
+// Context for one t-ehr-vendor-query-override-row: the query-table rows to pick from
+// (CONSTANTS.EHR_QUERY_ROWS) with `rowId` selected, the first when null. A stored id the table no
+// longer has stays as its own option, marked unknown, so saving the form never moves its search
+// onto another row; the server refuses it until the operator picks a row or removes it.
+function ehrVendorQueryOverrideContext(rowId, query) {
+  const rows = CONSTANTS.EHR_QUERY_ROWS.map((r) => ({ id: r.id, label: r.label, query: r.query }));
+  if (rowId && !rows.some((r) => r.id === rowId)) {
+    rows.unshift({ id: rowId, label: `${rowId} (unknown row)`, query: "none: this row no longer exists" });
+  }
+  const picked = rows.find((r) => r.id === rowId) || rows[0];
+  return {
+    options: rows.map((r) => ({ ...r, selected: r.id === picked.id })),
+    query: query || "",
+    defaultQuery: picked.query,
+  };
+}
+
+function addEhrVendorQueryOverrideRow() {
+  const row = Handlebars.compile(document.getElementById("t-ehr-vendor-query-override-row").innerHTML);
+  document
+    .getElementById("ehrVendorQueryOverrides")
+    .insertAdjacentHTML("beforeend", row(ehrVendorQueryOverrideContext(null, "")));
+}
+
+function showEhrVendorQueryDefault(select) {
+  select.closest(".ehrVendorQueryOverride").querySelector(".ehrVendorQueryDefault").textContent =
+    select.selectedOptions[0].dataset.default;
+}
+
+// [{row, query}] from the override rows on the form, leaving out any whose search is blank.
+function readEhrVendorQueryOverrides() {
+  return Array.from(document.querySelectorAll("#ehrVendorQueryOverrides .ehrVendorQueryOverride"))
+    .map((el) => ({
+      row: el.querySelector(".ehrVendorQueryOverrideRow").value,
+      query: el.querySelector(".ehrVendorQueryOverrideQuery").value.trim(),
+    }))
+    .filter((o) => o.query);
+}
+
 // ── Confidential client (JWK Set) settings, shared by the vendor form and the brand override ──
 
 const EHR_CLIENT_TYPE_CONFIDENTIAL = "confidential";
@@ -2713,6 +2766,7 @@ async function renderEhrVendors(queryParams) {
   const ehrVendors = ehrVendorsPaginated.results.map((vendor) => ({
     ...vendor,
     scopeLabels: ehrVendorScopeLabels(vendor.supportedScopes),
+    queryOverrideLabels: (vendor.queryOverrides || []).map((o) => ehrQueryRowLabel(o.row)),
     clientTypeLabel: CONSTANTS.EHR_CLIENT_TYPES[vendor.clientType] || vendor.clientType,
   }));
   let ehrVendorRecord = {};
@@ -2729,6 +2783,14 @@ async function renderEhrVendors(queryParams) {
   }
 
   ehrVendorRecord.scopeOptions = buildEhrVendorScopeOptions(ehrVendorRecord.supportedScopes);
+  ehrVendorRecord.scopeVersionOptions = buildEhrVendorScopeVersionOptions(ehrVendorRecord.scopeVersion);
+  ehrVendorRecord.queryOverrideRows = (ehrVendorRecord.queryOverrides || []).map((o) =>
+    ehrVendorQueryOverrideContext(o.row, o.query)
+  );
+  Handlebars.registerPartial(
+    "ehrVendorQueryOverrideRow",
+    document.getElementById("t-ehr-vendor-query-override-row").innerHTML
+  );
   ehrVendorRecord.clientTypeOptions = ehrClientTypeOptions(ehrVendorRecord.clientType);
   ehrVendorRecord.clientKeysPanel = ehrClientKeysPanel({
     ownerPath: `ehr_vendors/${ehrVendorRecord.id}`,
@@ -2776,6 +2838,8 @@ function readEhrVendorForm() {
     supportedScopes: readEhrVendorScopeCheckboxes() || null,
     skipTypeChecklist: document.getElementById("ehrVendorSkipTypeChecklist").checked,
     extraScopes: document.getElementById("ehrVendorExtraScopes").value.trim().split(/\s+/).filter(Boolean).join(" "),
+    scopeVersion: document.getElementById("ehrVendorScopeVersion").value,
+    queryOverrides: readEhrVendorQueryOverrides(),
     clientType: document.getElementById("ehrClientType").value,
   };
 }
@@ -2793,7 +2857,8 @@ async function updateEhrVendor(id) {
   const errors = validateEhrVendorForm();
   if (errors.length) return displayModalValidationError(errors);
   const response = await apiRequest("PATCH", `ehr_vendors/${id}`, readEhrVendorForm());
-  if (response.ok) await navReturnFromCrud();
+  // apiRequest returns nothing after showing a 400's validation errors.
+  if (response && response.ok) await navReturnFromCrud();
 }
 
 async function deleteEhrVendor(id) {

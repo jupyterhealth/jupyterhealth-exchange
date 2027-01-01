@@ -4,37 +4,24 @@ JHE's schema has three levels (vendor, brand with its base URL, location), so th
 is the brand. Selection ids are location pks, what the picker already sends. The vendor row
 carries the deployment's part of a sign-in: its `ehr_client_id` (the same registration the EHR
 Patient Portal uses; for a confidential client, the confidential app's id), its client type and
-signing keys (a brand may override both), the scopes its sign-in needs beyond the standard, and
-whether the vendor's own screen asks the patient which record types to share. The query table comes from the engine's
-registry, joined to the row by its display name (`VENDOR_KEYS`). This is the only module that
-reads those tables for the engine, so a schema change touches it and nothing else.
+signing keys (a brand may override both), the scopes its sign-in needs beyond the standard, its
+SMART scope version, whether the vendor's own screen asks the patient which record types to share,
+and replacement searches for rows of the query table. The query table itself is the engine's
+(`patient_access.core.profiles`). This is the only module that reads those tables for the engine,
+so a schema change touches it and nothing else.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from types import MappingProxyType
-
 from core.models import EhrBrand, EhrBrandLocation, EhrVendor
 from core.models.ehr_brand import CLIENT_TYPE_CONFIDENTIAL
 from core.patient_access.signing_keys import owner_methods_query
+from core.patient_access.vendor_rows import scope_version_of
 from patient_access.core.credentials import PUBLIC, AuthMethod, AuthMethodName
 from patient_access.core.models import Brand, Endpoint, Facility, Selection
 from patient_access.core.source_settings import SourceSettings
-from patient_access.core.vendors import VENDORS, VendorKey
+from patient_access.core.vendors import vendor_settings
 from patient_access.core.vocab import TypeChoice
-
-# The engine's registry key for each vendor row whose query table is not the standard one, matched
-# on the row's display name: the EhrVendor table has no stable key column. Renaming a row in the
-# admin unmaps it, and the row is then pulled with the standard table. "SMART Sandbox" is the dev
-# seed's vendor; the mapping ships everywhere but only acts where a row of that name exists.
-VENDOR_KEYS: Mapping[str, VendorKey] = MappingProxyType(
-    {
-        EhrVendor.EPIC_SANDBOX: VendorKey.EPIC,
-        EhrVendor.EPIC_PRODUCTION: VendorKey.EPIC,
-        "SMART Sandbox": VendorKey.SMART_REFERENCE,
-    }
-)
 
 
 def selection_for(location: EhrBrandLocation) -> Selection:
@@ -114,12 +101,14 @@ def source_settings(vendor_name: str, brand_id: str | None = None) -> SourceSett
     # A confidential client asks for a refresh token: it renews a long pull's access token and
     # lets a failed pull run again (patient_access/core/connections.py).
     offline = (OFFLINE_ACCESS,) if methods != (PUBLIC,) else ()
-    return VENDORS[VENDOR_KEYS.get(vendor_name, VendorKey.STANDARD)].settings(
+    return vendor_settings(
         vendor_name=vendor_name,
         client_id=row.ehr_client_id,
         extra_scopes=(*row.extra_scopes.split(), *offline),
         type_choice=type_choice_of(row),
         methods=methods,
+        scope_version=scope_version_of(vendor_name, row.scope_version),
+        query_overrides=row.query_override_map(),
     )
 
 

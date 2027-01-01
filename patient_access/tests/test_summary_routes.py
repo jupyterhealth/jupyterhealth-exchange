@@ -237,7 +237,12 @@ def test_an_operation_route_gets_no_count():
 def test_a_row_with_alternatives_must_say_what_it_keeps():
     with pytest.raises(ValidationError, match="needs `keep`"):
         QuerySpec(
-            label="X", resource_type="DocumentReference", query="DocumentReference", scope="s", alternatives=("a",)
+            id="x",
+            label="X",
+            resource_type="DocumentReference",
+            query="DocumentReference",
+            scope="s",
+            alternatives=("a",),
         )
 
 

@@ -410,7 +410,7 @@ def test_the_profile_pages_by_default_and_a_rows_own_count_wins():
 
     assert USCDI_PROFILE.page_size == 100
     spec = QuerySpec(
-        label="X", resource_type="Observation", scope="patient/Observation.read", query="Observation?_count=10"
+        id="x", label="X", resource_type="Observation", scope="patient/Observation.read", query="Observation?_count=10"
     )
     assert search_url(ISS, spec, "p1", 100)[1]["_count"] == "10"
 

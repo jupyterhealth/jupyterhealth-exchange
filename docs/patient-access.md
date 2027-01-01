@@ -121,10 +121,16 @@ To offer it to patients, in this order:
    `python manage.py patient_access_check`.
 3. With each EHR vendor, register `<site>/clients/uscdi-patient-access/callback` as a redirect
    URI, and put the client id the vendor issued on the vendor's row (`ehr_client_id`).
-   Patients pick a location of one of the vendor's brands: load a vendor's published brands with
-   `python manage.py import_ehr_brands`, or add a brand and its locations on the EHRs admin page
-   (a vendor's view lists its brands; a brand's view, its locations). Deleting a brand there
-   stops the pulls from it, as for an organization that is no longer set up.
+   The same row, on the EHRs admin page, holds what the vendor needs beyond the standard: extra
+   scopes, whether its own screen asks which record types to share, the SMART scope version it
+   spells scopes in (v1 `patient/X.read` or v2 `patient/X.rs`), and replacement searches for rows
+   of the query table it answers differently (a server whose documents carry no category gets
+   `DocumentReference` for Documents). Every vendor is pulled with the same query table; nothing
+   is matched by the row's name. Patients pick a location of one of the vendor's brands: load a
+   vendor's published brands with `python manage.py import_ehr_brands`, or add a brand and its
+   locations on the EHRs admin page (a vendor's view lists its brands; a brand's view, its
+   locations). Deleting a brand there stops the pulls from it, as for an organization that is no
+   longer set up.
 4. For each study: add the client, add its data source, and request the `*` scope.
 5. Invite the patients.
 

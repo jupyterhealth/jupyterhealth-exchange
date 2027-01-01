@@ -1,3 +1,4 @@
+from django import forms
 from django.contrib import admin
 from django.db import transaction
 
@@ -320,9 +321,32 @@ class ClientDataSourceAdmin(admin.ModelAdmin):
     raw_id_fields = ("client", "data_source")
 
 
+class EhrVendorAdminForm(forms.ModelForm):
+    class Meta:
+        model = EhrVendor
+        fields = "__all__"
+
+    def clean_query_overrides(self):
+        from core.patient_access.vendor_rows import query_override_errors
+
+        value = self.cleaned_data["query_overrides"]
+        if errors := query_override_errors(value):
+            raise forms.ValidationError(errors)
+        return value
+
+
 @admin.register(EhrVendor)
 class EhrVendorAdmin(admin.ModelAdmin):
-    list_display = ("name", "ehr_client_id", "skip_type_checklist", "extra_scopes", "client_type", "id")
+    form = EhrVendorAdminForm
+    list_display = (
+        "name",
+        "ehr_client_id",
+        "skip_type_checklist",
+        "extra_scopes",
+        "scope_version",
+        "client_type",
+        "id",
+    )
     search_fields = ("name",)
 
 

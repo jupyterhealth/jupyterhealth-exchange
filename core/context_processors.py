@@ -68,6 +68,13 @@ def _saml2_enabled():
     return enabled
 
 
+def _ehr_query_rows():
+    """USCDI Patient Access query-table rows an EHR row may override, for the EHRs admin page."""
+    from core.patient_access.vendor_rows import query_rows
+
+    return query_rows()
+
+
 def constants(request):
     site_url = get_setting("site.url", settings.SITE_URL)
     site_logo = get_setting("site.ui.logo", "")
@@ -86,6 +93,8 @@ def constants(request):
         "ORGANIZATION_TYPES": json.dumps(Organization.ORGANIZATION_TYPES),
         "DATA_SOURCE_TYPES": json.dumps(DataSource.DATA_SOURCE_TYPES),
         "EHR_SUPPORTED_SCOPES": json.dumps(EhrVendor.SUPPORTED_SCOPES),
+        "EHR_QUERY_ROWS": json.dumps(_ehr_query_rows()),
+        "EHR_SCOPE_VERSIONS": json.dumps(dict(EhrVendor.SCOPE_VERSIONS)),
         "EHR_PATIENT_PORTAL_BASE_SCOPES": EhrVendor.BASE_SCOPES,
         "EHR_CLIENT_TYPES": json.dumps(dict(EHR_CLIENT_TYPES)),
         "EHR_CLIENT_KEY_ALGORITHMS": json.dumps(dict(EhrClientKey.ALGORITHMS)),

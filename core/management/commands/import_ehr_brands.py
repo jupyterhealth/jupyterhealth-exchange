@@ -289,7 +289,10 @@ class Command(BaseCommand):
             if not vendor_name:
                 raise CommandError("--vendor needs a vendor row name")
             if vendor_name in EhrVendor.DEFAULTS_BY_NAME:
-                raise CommandError(f'"{vendor_name}" is a known vendor\'s row: use --epic or --oracle-health')
+                raise CommandError(
+                    f'"{vendor_name}" is a row with built-in settings (EhrVendor.DEFAULTS_BY_NAME): use --epic or '
+                    "--oracle-health for a known vendor's file"
+                )
             kwargs = {
                 "vendor_name": vendor_name,
                 "settings": SignInSettings(
