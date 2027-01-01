@@ -105,6 +105,44 @@ async def test_summarize_groups_by_type_with_date_range(auth, fake_client):
 
 
 @pytest.mark.asyncio
+async def test_summarize_orders_mixed_time_zones_by_instant(auth, fake_client):
+    # 08:00-08:00 is 16:00Z, so it is the later reading despite sorting first as text.
+    fake_client.fhir_get.return_value = {
+        "total": 2,
+        "entry": [
+            _entry("o1", "omh:heart-rate:2.0", "Heart rate", "2026-12-28T14:16:00Z", 70),
+            _entry("o2", "omh:heart-rate:2.0", "Heart rate", "2026-12-28T08:00:00-08:00", 72),
+        ],
+    }
+    summary = await summarize_patient_observations(patient_id="40006", base_url="http://jhe")
+    assert summary["types"]["Heart rate"] == {
+        "count": 2,
+        "earliest": "2026-12-28T14:16:00Z",
+        "latest": "2026-12-28T08:00:00-08:00",
+    }
+
+
+@pytest.mark.asyncio
+async def test_summarize_handles_times_without_a_zone_or_unparseable(auth, fake_client):
+    # No zone is read as UTC; an unparseable time still counts but can't be a boundary.
+    fake_client.fhir_get.return_value = {
+        "total": 4,
+        "entry": [
+            _entry("o1", "omh:heart-rate:2.0", "Heart rate", "not-a-date", 70),
+            _entry("o2", "omh:heart-rate:2.0", "Heart rate", "2026-12-28T10:00:00", 71),
+            _entry("o3", "omh:heart-rate:2.0", "Heart rate", "2026-12-28T08:00:00-08:00", 72),
+            _entry("o4", "omh:heart-rate:2.0", "Heart rate", "2026-12-27", 73),
+        ],
+    }
+    summary = await summarize_patient_observations(patient_id="40006", base_url="http://jhe")
+    assert summary["types"]["Heart rate"] == {
+        "count": 4,
+        "earliest": "2026-12-27",
+        "latest": "2026-12-28T08:00:00-08:00",
+    }
+
+
+@pytest.mark.asyncio
 async def test_get_patient_observations_date_filter_server_side(auth, fake_client):
     # The date window is sent to the backend; the tool pages the windowed set directly.
     fake_client.fhir_get.return_value = {
