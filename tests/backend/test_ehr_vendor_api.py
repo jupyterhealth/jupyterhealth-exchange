@@ -1,8 +1,8 @@
 """Tests for the EHRs admin API: /api/v1/ehr_vendors, superuser-only like /api/v1/practitioners.
 
-EhrVendor is the only thing this API lets an admin edit -- EhrBrand/EhrBrandLocation are
-read-only, nested under their vendor for display (managed by manage.py import_ehr_brands and
-the plain Django admin instead).
+A vendor's detail lists its brands and their locations, read-only: those are edited at
+/api/v1/ehr_brands and /api/v1/ehr_brand_locations (test_ehr_brand_api.py), and most come from
+manage.py import_ehr_brands.
 """
 
 import pytest

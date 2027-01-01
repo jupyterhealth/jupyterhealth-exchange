@@ -4,6 +4,7 @@ from .data_source import CodeableConceptSerializer as CodeableConceptSerializer
 from .data_source import DataSourceSerializer as DataSourceSerializer
 from .data_source import DataSourceSupportedScopeSerializer as DataSourceSupportedScopeSerializer
 from .ehr_brand import EhrBrandDetailSerializer as EhrBrandDetailSerializer
+from .ehr_brand import EhrBrandLocationDetailSerializer as EhrBrandLocationDetailSerializer
 from .ehr_brand import EhrBrandLocationSerializer as EhrBrandLocationSerializer
 from .ehr_brand import EhrBrandSerializer as EhrBrandSerializer
 from .ehr_brand import EhrClientKeySerializer as EhrClientKeySerializer

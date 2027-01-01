@@ -2,29 +2,51 @@ import logging
 
 from django.db.models import Prefetch, ProtectedError
 from rest_framework.exceptions import ValidationError
-from rest_framework.mixins import RetrieveModelMixin, UpdateModelMixin
+from rest_framework.mixins import CreateModelMixin, DestroyModelMixin, RetrieveModelMixin, UpdateModelMixin
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.viewsets import GenericViewSet, ModelViewSet
 
 from core.models import EhrBrand, EhrBrandLocation, EhrVendor
 from core.pagination import CustomPageNumberPagination
 from core.permissions import IsSuperUser
-from core.serializers import EhrBrandDetailSerializer, EhrVendorListSerializer, EhrVendorSerializer
+from core.serializers import (
+    EhrBrandDetailSerializer,
+    EhrBrandLocationDetailSerializer,
+    EhrVendorListSerializer,
+    EhrVendorSerializer,
+)
 
 from .ehr_client_keys import ClientKeyActions
 
 logger = logging.getLogger(__name__)
 
 
-class EhrBrandViewSet(ClientKeyActions, RetrieveModelMixin, UpdateModelMixin, GenericViewSet):
-    """One brand's confidential client settings: its client type override and its own JWK Set.
-    No list (Epic alone has thousands of brands; the vendor detail lists them) and no create or
-    delete (brands come from import_ehr_brands). Only `client_type_override` is writable."""
+class EhrBrandViewSet(
+    ClientKeyActions, CreateModelMixin, RetrieveModelMixin, UpdateModelMixin, DestroyModelMixin, GenericViewSet
+):
+    """One brand: create (under a vendor), read with its locations, update (its own fields and its
+    confidential client override), delete (with its locations and its own keys), and its JWK Set.
+    No list: Epic alone has thousands of brands, and the vendor detail lists its own. Most brands
+    come from import_ehr_brands; this is for one the import does not cover, or a correction."""
 
     serializer_class = EhrBrandDetailSerializer
-    queryset = EhrBrand.objects.select_related("vendor").prefetch_related("client_keys")
+    queryset = EhrBrand.objects.select_related("vendor").prefetch_related(
+        "client_keys", Prefetch("locations", queryset=EhrBrandLocation.objects.order_by("name", "id"))
+    )
     permission_classes = [IsAuthenticated, IsSuperUser]
     client_key_owner = "brand"
+
+
+class EhrBrandLocationViewSet(
+    CreateModelMixin, RetrieveModelMixin, UpdateModelMixin, DestroyModelMixin, GenericViewSet
+):
+    """One location (the facility a patient picks): create (under a brand), read, update,
+    delete. No list: the brand's detail lists its locations. A patient's FhirSource that named a
+    deleted location keeps its records; it only loses the link."""
+
+    serializer_class = EhrBrandLocationDetailSerializer
+    queryset = EhrBrandLocation.objects.select_related("brand")
+    permission_classes = [IsAuthenticated, IsSuperUser]
 
 
 class EhrVendorViewSet(ClientKeyActions, ModelViewSet):

@@ -86,10 +86,20 @@ def consented(patient, device, organization):
     return study
 
 
+def example_vendor() -> EhrBrand:
+    """The test job's vendor row and a brand under it: the directory refuses a pull whose brand it
+    cannot find (deleted on the admin page), so a pull that runs through the wiring names this one."""
+    vendor = EhrVendor.objects.create(name="Example Vendor", ehr_client_id="cid")
+    return EhrBrand.objects.create(name="Example Health", vendor=vendor, fhir_base_url=ISS)
+
+
 def pull(patient, device, fhir_source, **overrides):
+    brand = EhrBrand.objects.filter(vendor__name="Example Vendor").first()
+    source = job().source
     values = {
         "participant": participant(patient_id=patient.id, data_source_id=device.id, fhir_source_id=fhir_source.id),
         "deliveries": [Delivery(backend=BackendName.JHE)],
+        "source": source.model_copy(update={"endpoint_id": str(brand.id)}) if brand else source,
     } | overrides
     return job(**values)
 
@@ -305,7 +315,7 @@ def test_the_directory_reads_the_vendor_row(db):
 
 def test_a_pull_runs_through_the_wiring_into_jhes_store(patient, device, fhir_source, consented, tmp_path):
     cache.clear()
-    EhrVendor.objects.create(name="Example Vendor", ehr_client_id="cid")  # the test job's vendor
+    example_vendor()
     with override_settings(
         PATIENT_ACCESS_ENABLED=True, PATIENT_ACCESS_ENCRYPTION_KEYS=[TEST_KEY], PATIENT_ACCESS_WORKING_DIR=str(tmp_path)
     ):
@@ -356,7 +366,7 @@ def ehr():
 @pytest.fixture
 def module(tmp_path):
     cache.clear()
-    EhrVendor.objects.create(name="Example Vendor", ehr_client_id="cid")  # the test job's vendor
+    example_vendor()
     with override_settings(
         PATIENT_ACCESS_ENABLED=True, PATIENT_ACCESS_ENCRYPTION_KEYS=[TEST_KEY], PATIENT_ACCESS_WORKING_DIR=str(tmp_path)
     ):

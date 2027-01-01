@@ -48,6 +48,7 @@ api_router.register(r"observations", views.ObservationViewSet, basename="Observa
 api_router.register(r"data_sources", views.DataSourceViewSet, basename="DataSource")
 api_router.register(r"ehr_vendors", views.EhrVendorViewSet, basename="EhrVendor")
 api_router.register(r"ehr_brands", views.EhrBrandViewSet, basename="EhrBrand")
+api_router.register(r"ehr_brand_locations", views.EhrBrandLocationViewSet, basename="EhrBrandLocation")
 api_router.register(r"clients", views.ClientViewSet, basename="Client")
 api_router.register(r"fhir_sources", views.FhirSourceViewSet, basename="FhirSource")
 api_router.register(r"invitation", views.PatientInvitationViewSet, basename="PatientInvitation")

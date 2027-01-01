@@ -2464,14 +2464,15 @@ function ehrClientKeyRow(key) {
 }
 
 // Context for t-ehr-client-keys. `ownerPath` is the API path of the vendor or brand that owns the
-// keys (ehr_vendors/<id> or ehr_brands/<id>).
+// keys (ehr_vendors/<id> or ehr_brands/<id>). `saveFirst` names the record not created yet
+// ("vendor" or "brand"): keys are added once it exists.
 function ehrClientKeysPanel({ ownerPath, jwksUrl, keys, canEdit, visible, saveFirst }) {
   return {
     ownerPath: ownerPath,
     jwksUrl: jwksUrl,
     canEdit: !!canEdit,
     visible: !!visible,
-    saveFirst: !!saveFirst,
+    saveFirst: saveFirst || null,
     keys: (keys || []).map(ehrClientKeyRow),
     algOptions: Object.entries(CONSTANTS.EHR_CLIENT_KEY_ALGORITHMS).map(([value, label]) => ({ value, label })),
   };
@@ -2481,6 +2482,7 @@ function registerEhrClientKeyPartials() {
   Handlebars.registerPartial("ehrClientKeys", document.getElementById("t-ehr-client-keys").innerHTML);
   Handlebars.registerPartial("ehrClientKeyList", document.getElementById("t-ehr-client-key-list").innerHTML);
   Handlebars.registerPartial("ehrBrandModal", document.getElementById("t-ehr-brand-modal").innerHTML);
+  Handlebars.registerPartial("ehrLocationModal", document.getElementById("t-ehr-location-modal").innerHTML);
 }
 
 function toggleEhrClientKeys(select) {
@@ -2565,34 +2567,120 @@ function copyEhrClientText(text, button) {
   });
 }
 
-// The brand override modal returns to its vendor's detail view, where the brand was picked.
-// Moving between the vendor and brand modals: the open modal must be fully hidden before nav()
-// replaces the page, or its backdrop is left behind with nothing to remove it and the page stays
-// blocked after the next modal closes.
+// Brands and locations open in the EHRs crud modal in place of the vendor form, with
+// `record: "brand" | "location"` in the route's params: a brand from its vendor's view (and back
+// there), a location from its brand's view (and back there). Moving between them: the open modal
+// must be fully hidden before nav() replaces the page, or its backdrop is left behind with nothing
+// to remove it and the page stays blocked after the next modal closes.
 async function hideCrudModalThen(route, params) {
   crudModal.hide();
   await new Promise((resolve) => setTimeout(resolve, 600)); // wait for the modal to hide
   await nav(route, params);
 }
 
-async function openEhrBrand(brandId) {
-  await hideCrudModalThen("ehrs", { brandId: brandId, update: true });
+async function openEhrRecord(params) {
+  await hideCrudModalThen("ehrs", params);
 }
 
 async function closeEhrBrand(vendorId) {
   await hideCrudModalThen("ehrs", { id: vendorId, read: true });
 }
 
+async function closeEhrLocation(brandId) {
+  await hideCrudModalThen("ehrs", { record: "brand", id: brandId, read: true });
+}
+
+function nullIfBlank(id) {
+  return document.getElementById(id).value.trim() || null;
+}
+
+function validateEhrBrandForm() {
+  const errors = [];
+  if (!nullIfBlank("ehrBrandName")) errors.push("Name is required.");
+  if (!nullIfBlank("ehrBrandFhirBaseUrl")) errors.push("FHIR Base URL is required.");
+  return errors;
+}
+
+function readEhrBrandForm() {
+  return {
+    name: nullIfBlank("ehrBrandName"),
+    fhirBaseUrl: nullIfBlank("ehrBrandFhirBaseUrl"),
+    fhirVersion: nullIfBlank("ehrBrandFhirVersion"),
+    npiType2: nullIfBlank("ehrBrandNpi"),
+    clientTypeOverride: document.getElementById("ehrClientType").value || null,
+  };
+}
+
+// A new brand opens in its own view, where its locations are added: a brand without a location
+// is not offered to patients.
+async function createEhrBrand(vendorId) {
+  clearModalValidationErrors();
+  const errors = validateEhrBrandForm();
+  if (errors.length) return displayModalValidationError(errors);
+  const response = await apiRequest("POST", "ehr_brands", { vendor: vendorId, ...readEhrBrandForm() });
+  if (!response || !response.ok) return;
+  const brand = await response.json();
+  await openEhrRecord({ record: "brand", id: brand.id, read: true });
+}
+
 async function updateEhrBrand(id, vendorId) {
   clearModalValidationErrors();
-  const override = document.getElementById("ehrClientType").value || null;
-  const response = await apiRequest("PATCH", `ehr_brands/${id}`, { clientTypeOverride: override });
+  const errors = validateEhrBrandForm();
+  if (errors.length) return displayModalValidationError(errors);
+  const response = await apiRequest("PATCH", `ehr_brands/${id}`, readEhrBrandForm());
   if (response && response.ok) await closeEhrBrand(vendorId);
 }
 
-async function loadEhrBrandRecord(queryParams) {
-  const response = await apiRequest("GET", `ehr_brands/${queryParams.brandId}`);
-  const brand = await response.json();
+async function deleteEhrBrand(id, vendorId) {
+  if (await apiRequest("DELETE", `ehr_brands/${id}`)) await closeEhrBrand(vendorId);
+}
+
+function validateEhrLocationForm() {
+  return nullIfBlank("ehrLocationName") ? [] : ["Name is required."];
+}
+
+function readEhrLocationForm() {
+  return {
+    name: nullIfBlank("ehrLocationName"),
+    addressText: document.getElementById("ehrLocationAddressText").value.trim(),
+    city: nullIfBlank("ehrLocationCity"),
+    state: nullIfBlank("ehrLocationState"),
+    postalCode: nullIfBlank("ehrLocationPostalCode"),
+    country: nullIfBlank("ehrLocationCountry"),
+  };
+}
+
+async function createEhrLocation(brandId) {
+  clearModalValidationErrors();
+  const errors = validateEhrLocationForm();
+  if (errors.length) return displayModalValidationError(errors);
+  const response = await apiRequest("POST", "ehr_brand_locations", { brand: brandId, ...readEhrLocationForm() });
+  if (response && response.ok) await closeEhrLocation(brandId);
+}
+
+async function updateEhrLocation(id, brandId) {
+  clearModalValidationErrors();
+  const errors = validateEhrLocationForm();
+  if (errors.length) return displayModalValidationError(errors);
+  const response = await apiRequest("PATCH", `ehr_brand_locations/${id}`, readEhrLocationForm());
+  if (response && response.ok) await closeEhrLocation(brandId);
+}
+
+async function deleteEhrLocation(id, brandId) {
+  if (await apiRequest("DELETE", `ehr_brand_locations/${id}`)) await closeEhrLocation(brandId);
+}
+
+// The brand the modal shows: fetched, or for a new one its vendor (from the list already loaded).
+async function loadEhrBrandRecord(queryParams, ehrVendors) {
+  let brand;
+  if (queryParams.create) {
+    const vendorId = parseInt(queryParams.vendorId);
+    let vendor = ehrVendors.find((v) => v.id === vendorId);
+    if (!vendor) vendor = await (await apiRequest("GET", `ehr_vendors/${vendorId}`)).json();
+    brand = { vendor: vendorId, vendorName: vendor.name, vendorClientType: vendor.clientType, locations: [] };
+  } else {
+    brand = await (await apiRequest("GET", `ehr_brands/${queryParams.id}`)).json();
+  }
   const vendorLabel = CONSTANTS.EHR_CLIENT_TYPES[brand.vendorClientType] || brand.vendorClientType;
   brand.clientTypeOptions = ehrClientTypeOptions(brand.clientTypeOverride, `Use vendor setting (${vendorLabel})`);
   brand.clientKeysPanel = ehrClientKeysPanel({
@@ -2601,8 +2689,18 @@ async function loadEhrBrandRecord(queryParams) {
     keys: brand.clientKeys,
     canEdit: !!queryParams.update,
     visible: brand.clientTypeOverride === EHR_CLIENT_TYPE_CONFIDENTIAL,
+    saveFirst: queryParams.create ? "brand" : null,
   });
   return brand;
+}
+
+// The location the modal shows: fetched, or for a new one its brand.
+async function loadEhrLocationRecord(queryParams) {
+  if (queryParams.create) {
+    const brand = await (await apiRequest("GET", `ehr_brands/${queryParams.brandId}`)).json();
+    return { brand: brand.id, brandName: brand.name, vendor: brand.vendor };
+  }
+  return await (await apiRequest("GET", `ehr_brand_locations/${queryParams.id}`)).json();
 }
 
 async function renderEhrVendors(queryParams) {
@@ -2618,10 +2716,11 @@ async function renderEhrVendors(queryParams) {
     clientTypeLabel: CONSTANTS.EHR_CLIENT_TYPES[vendor.clientType] || vendor.clientType,
   }));
   let ehrVendorRecord = {};
-  // A brandId opens one brand's client settings in the crud modal instead of a vendor form.
-  const ehrBrandRecord = queryParams.brandId ? await loadEhrBrandRecord(queryParams) : null;
+  // `record` opens a brand or a location in the crud modal instead of a vendor form.
+  const ehrBrandRecord = queryParams.record === "brand" ? await loadEhrBrandRecord(queryParams, ehrVendors) : null;
+  const ehrLocationRecord = queryParams.record === "location" ? await loadEhrLocationRecord(queryParams) : null;
 
-  if (!ehrBrandRecord && (queryParams.read || queryParams.update || queryParams.delete)) {
+  if (!queryParams.record && (queryParams.read || queryParams.update || queryParams.delete)) {
     const ehrVendorRecordResponse = await apiRequest(
       "GET",
       `ehr_vendors/${queryParams.id}`
@@ -2637,7 +2736,7 @@ async function renderEhrVendors(queryParams) {
     keys: ehrVendorRecord.clientKeys,
     canEdit: !!queryParams.update,
     visible: ehrVendorRecord.clientType === EHR_CLIENT_TYPE_CONFIDENTIAL,
-    saveFirst: !!queryParams.create,
+    saveFirst: queryParams.create ? "vendor" : null,
   });
   ehrVendorRecord.brands = (ehrVendorRecord.brands || []).map((brand) => ({
     ...brand,
@@ -2655,6 +2754,7 @@ async function renderEhrVendors(queryParams) {
     ehrVendors: ehrVendors,
     ehrVendorRecord: ehrVendorRecord,
     ehrBrandRecord: ehrBrandRecord,
+    ehrLocationRecord: ehrLocationRecord,
     // The EHRs route is superuserOnly, so anyone who can reach this page can manage it.
     canManageEhrVendors: true,
   };

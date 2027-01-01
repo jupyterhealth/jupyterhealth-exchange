@@ -1,3 +1,5 @@
+from urllib.parse import urlsplit
+
 from django.conf import settings
 from django.urls import reverse
 from rest_framework import serializers
@@ -38,15 +40,58 @@ class ExtraScopesField(serializers.CharField):
         return normalize_scopes(super().to_internal_value(data))
 
 
+class FhirBaseUrlField(serializers.CharField):
+    """A brand's FHIR base URL, the SMART `iss` a patient is sent to: an absolute http(s) URL,
+    kept as given (trimmed), as import_ehr_brands keeps the bundle's."""
+
+    def to_internal_value(self, data):
+        value = super().to_internal_value(data).strip()
+        parts = urlsplit(value)
+        if parts.scheme not in ("https", "http") or not parts.netloc:
+            raise serializers.ValidationError("Enter an absolute https:// URL.")
+        return value
+
+
 class EhrBrandLocationSerializer(serializers.ModelSerializer):
+    """A location as its brand's detail lists it."""
+
     class Meta:
         model = EhrBrandLocation
         fields = ["id", "name", "address_text", "city", "state", "postal_code", "country"]
 
 
+class EhrBrandLocationDetailSerializer(serializers.ModelSerializer):
+    """One location, for /api/v1/ehr_brand_locations/<id>. Its brand is set when it is created
+    and cannot change; `vendor` is for the admin page's way back."""
+
+    brand_name = serializers.CharField(source="brand.name", read_only=True)
+    vendor = serializers.IntegerField(source="brand.vendor_id", read_only=True)
+
+    class Meta:
+        model = EhrBrandLocation
+        fields = [
+            "id",
+            "brand",
+            "brand_name",
+            "vendor",
+            "name",
+            "address_text",
+            "city",
+            "state",
+            "postal_code",
+            "country",
+            "last_updated",
+        ]
+        read_only_fields = ["id", "brand_name", "vendor", "last_updated"]
+
+    def validate_brand(self, brand):
+        if self.instance is not None and brand != self.instance.brand:
+            raise serializers.ValidationError("A location cannot move to another brand.")
+        return brand
+
+
 class EhrBrandSerializer(serializers.ModelSerializer):
-    # Read-only: EhrBrand/EhrBrandLocation are managed by manage.py import_ehr_brands and the
-    # plain Django admin, not the EHRs admin page -- only EhrVendor is editable there.
+    # Read-only, as the vendor's detail lists its brands: a brand is edited at /api/v1/ehr_brands.
     locations = EhrBrandLocationSerializer(many=True, read_only=True)
 
     class Meta:
@@ -66,14 +111,18 @@ class EhrBrandSerializer(serializers.ModelSerializer):
 
 
 class EhrBrandDetailSerializer(serializers.ModelSerializer):
-    """One brand's confidential client settings, for /api/v1/ehr_brands/<id>. Only
-    `client_type_override` is writable: null follows the vendor, a value overrides it."""
+    """One brand, for /api/v1/ehr_brands/<id>: its own fields, its confidential client override
+    (null follows the vendor, a value overrides it), its keys and its locations. Its vendor is set
+    when it is created and cannot change."""
 
+    name = serializers.CharField()
+    fhir_base_url = FhirBaseUrlField()
     vendor_name = serializers.CharField(source="vendor.name", read_only=True)
     vendor_client_type = serializers.CharField(source="vendor.client_type", read_only=True)
     effective_client_type = serializers.CharField(read_only=True)
     jwks_url = serializers.SerializerMethodField()
     client_keys = EhrClientKeySerializer(many=True, read_only=True)
+    locations = EhrBrandLocationSerializer(many=True, read_only=True)
 
     class Meta:
         model = EhrBrand
@@ -84,16 +133,45 @@ class EhrBrandDetailSerializer(serializers.ModelSerializer):
             "vendor_name",
             "vendor_client_type",
             "fhir_base_url",
+            "fhir_version",
+            "npi_type_2",
             "client_type_override",
             "effective_client_type",
             "jwks_url",
             "client_keys",
+            "locations",
             "last_updated",
         ]
-        read_only_fields = [f for f in fields if f != "client_type_override"]
+        read_only_fields = [
+            "id",
+            "vendor_name",
+            "vendor_client_type",
+            "effective_client_type",
+            "jwks_url",
+            "client_keys",
+            "locations",
+            "last_updated",
+        ]
 
-    def get_jwks_url(self, brand) -> str:
-        return brand_jwks_url(brand.id)
+    def validate_vendor(self, vendor):
+        if self.instance is not None and vendor != self.instance.vendor:
+            raise serializers.ValidationError("A brand cannot move to another vendor.")
+        return vendor
+
+    def validate_fhir_base_url(self, url):
+        """Unique, with or without a trailing slash: imported brands keep the bundle's spelling
+        (often `.../R4/`), and the same server typed as `.../R4` is the same brand (import_ehr_brands
+        matches base URLs the same way)."""
+        bare = url.rstrip("/")
+        taken = EhrBrand.objects.filter(fhir_base_url__in=[bare, f"{bare}/"])
+        if self.instance is not None:
+            taken = taken.exclude(id=self.instance.id)
+        if taken.exists():
+            raise serializers.ValidationError("Another brand already has this FHIR base URL.")
+        return url
+
+    def get_jwks_url(self, brand) -> str | None:
+        return brand_jwks_url(brand.id) if brand.id else None
 
 
 class EhrVendorListSerializer(serializers.ModelSerializer):

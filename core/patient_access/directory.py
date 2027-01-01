@@ -83,12 +83,15 @@ def auth_methods(vendor: EhrVendor, brand_id: str | None) -> tuple[AuthMethod, .
     """How JHE authenticates at the brand's token endpoint. A confidential client signs with the
     keys whose private half JHE holds, newest first: the brand's own when the brand overrides the
     vendor's client type, otherwise the vendor's. A confidential client with no such key has no
-    method, so the launch says the organization is not set up yet."""
-    brand = (
-        EhrBrand.objects.select_related("vendor").filter(id=int(brand_id), vendor=vendor).first()
-        if brand_id is not None and brand_id.isdigit()
-        else None
-    )
+    method, so the launch says the organization is not set up yet. Raises KeyError when the
+    brand is named but is no longer this vendor's (deleted on the admin page, or moved in the
+    Django admin): its override and keys went with it, so its pulls are not set up any more."""
+    brand = None
+    if brand_id is not None:
+        if brand_id.isdigit():
+            brand = EhrBrand.objects.select_related("vendor").filter(id=int(brand_id), vendor=vendor).first()
+        if brand is None:
+            raise KeyError(brand_id)
     client_type = brand.effective_client_type if brand is not None else vendor.client_type
     if client_type != CLIENT_TYPE_CONFIDENTIAL:
         return (PUBLIC,)
@@ -102,8 +105,8 @@ def source_settings(vendor_name: str, brand_id: str | None = None) -> SourceSett
     """The registration and query table for a vendor row, as seen from one of its brands (the
     engine's endpoint id): a brand can override the client type and keys. Called at launch, at
     the callback and once per worker run, never stored, so a changed client id or key takes
-    effect on the next call. Raises KeyError when the row is missing or has no client id: the
-    vendor is not set up."""
+    effect on the next call. Raises KeyError when the row is missing or has no client id, or
+    the brand is gone: the vendor, or the brand, is not set up."""
     row = EhrVendor.objects.filter(name=vendor_name).first()
     if row is None or not row.ehr_client_id:
         raise KeyError(vendor_name)

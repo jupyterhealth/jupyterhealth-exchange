@@ -167,14 +167,11 @@ def test_a_brand_follows_its_vendor_until_overridden(superuser_client, vendor, b
     assert r.json()["effectiveClientType"] == "confidential"
 
 
-def test_only_the_override_is_writable_on_a_brand(superuser_client, brand):
-    r = superuser_client.patch(
-        f"{BRANDS}/{brand.id}", {"clientTypeOverride": "confidential", "name": "Renamed", "fhirBaseUrl": "https://x"}
-    )
+def test_the_override_is_written_with_the_brands_own_fields(superuser_client, brand):
+    r = superuser_client.patch(f"{BRANDS}/{brand.id}", {"clientTypeOverride": "confidential", "name": "Renamed"})
     assert r.status_code == 200
     brand.refresh_from_db()
-    assert brand.client_type_override == "confidential"
-    assert brand.name == "NY Hospital" and brand.fhir_base_url == "https://ny.example.org/R4"
+    assert brand.client_type_override == "confidential" and brand.name == "Renamed"
 
 
 def test_a_brand_has_its_own_jwks(client, superuser_client, vendor, brand):
@@ -191,10 +188,14 @@ def test_the_vendor_detail_marks_overridden_brands(superuser_client, vendor, bra
     assert listed["clientTypeOverride"] == "confidential"
 
 
-def test_brands_cannot_be_listed_created_or_deleted(superuser_client, brand):
-    assert superuser_client.get(BRANDS).status_code == 404
-    assert superuser_client.post(BRANDS, {"name": "x"}).status_code == 404
-    assert superuser_client.delete(f"{BRANDS}/{brand.id}").status_code == 405
+def test_brands_are_not_listed(superuser_client, brand):
+    assert superuser_client.get(BRANDS).status_code == 405  # the vendor's detail lists its brands
+
+
+def test_deleting_a_brand_deletes_its_own_keys(superuser_client, brand):
+    superuser_client.post(f"{BRANDS}/{brand.id}/client_keys/generate", {})
+    assert superuser_client.delete(f"{BRANDS}/{brand.id}").status_code == 204
+    assert not EhrClientKey.objects.exists()
 
 
 @pytest.mark.parametrize(
