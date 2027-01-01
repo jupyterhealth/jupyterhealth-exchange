@@ -16,7 +16,7 @@ than run with the pull silently off.
 | Environment variable | Meaning |
 |---|---|
 | `PATIENT_ACCESS_ENABLED` | `true` turns the pull on. Default: off. |
-| `PATIENT_ACCESS_ENCRYPTION_KEYS` | Required when on. Comma-separated Fernet keys (`python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`). The first encrypts the hospital's tokens, the PKCE verifiers and each pull's working key at rest; any decrypts. See "Rotating the keys" below. |
+| `PATIENT_ACCESS_ENCRYPTION_KEYS` | Required when on. Comma-separated Fernet keys (`python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`). The first encrypts the hospital's tokens (refresh tokens included), the PKCE verifiers, each pull's working key and the confidential clients' private signing keys at rest; any decrypts. See "Rotating the keys" below. |
 | `PATIENT_ACCESS_WORKING_DIR` | Where a pull waits between fetch and delivery, encrypted with its own key and deleted when it ends. Default: `jhe-patient-access` under the system's temporary directory; an empty value means the default. See "The working directory" below. |
 
 ### The working directory
@@ -58,6 +58,10 @@ What happens to anything written with a key that is no longer in the list:
 - a pending sign-in is treated as expired, and the patient starts again;
 - a running pull is ended at once as failed, cause `configuration` (its token and its files
   cannot be read any more), and the patient connects again;
+- a connection's refresh token is treated as gone: no renewal, no repeat pull, and it is not
+  revoked at the hospital (it expires there on its own);
+- a confidential client's private signing key cannot sign, so sign-ins to that vendor fail as
+  not set up until the key is generated or imported again;
 - the list of a patient's pulls is unaffected: it reads nothing encrypted.
 
 Everything else is a `JheSetting` row under `patient_access.`, editable on the settings page and
@@ -117,11 +121,65 @@ To offer it to patients, in this order:
    `python manage.py patient_access_check`.
 3. With each EHR vendor, register `<site>/clients/uscdi-patient-access/callback` as a redirect
    URI, and put the client id the vendor issued on the vendor's row (`ehr_client_id`).
+   The same row, on the EHRs admin page, holds what the vendor needs beyond the standard: extra
+   scopes, whether its own screen asks which record types to share, the SMART scope version it
+   spells scopes in (v1 `patient/X.read` or v2 `patient/X.rs`), and replacement searches for rows
+   of the query table it answers differently (a server whose documents carry no category gets
+   `DocumentReference` for Documents). Every vendor is pulled with the same query table; nothing
+   is matched by the row's name. Patients pick a location of one of the vendor's brands: load a
+   vendor's published brands with `python manage.py import_ehr_brands`, or add a brand and its
+   locations on the EHRs admin page (a vendor's view lists its brands; a brand's view, its
+   locations). Deleting a brand there stops the pulls from it, as for an organization that is no
+   longer set up.
 4. For each study: add the client, add its data source, and request the `*` scope.
 5. Invite the patients.
 
 A patient then opens the invitation link, picks their hospital, ticks the record types (unless
 the vendor's own screen asks), signs in at the hospital, and watches the pull's status.
+
+### Confidential clients
+
+A vendor row is a public client unless its client type says otherwise; a brand can override its
+vendor's type. For a **confidential client (JWKS)**, JHE authenticates its token requests with
+`private_key_jwt`: a client assertion signed with one of the keys on the EHRs admin page, whose
+public halves JHE serves at `<site>/.well-known/jwks/ehr-vendor/<id>.json` (or
+`.../ehr-brand/<id>.json` for a brand with its own). Register that URL with the vendor, and put
+the confidential app's client id on the row.
+
+- **Which key.** The newest key whose private half JHE holds (generated on the page, or
+  imported); one with only a public half is published but never signs. A brand that overrides
+  its vendor's type uses its own keys only. With no such key, the launch is refused as not set up.
+- **The algorithm.** When the hospital's SMART configuration lists the signing algorithms it
+  takes, a key it does not take refuses the launch, rather than fail at the token request.
+- **The same way, every time.** The method and key chosen at the launch are recorded on the
+  sign-in, and every request made with what it returned (the code exchange, each renewal, the
+  revocation) authenticates with them.
+- **Offline access.** A confidential client also asks for `offline_access`, so the hospital can
+  issue a refresh token. What JHE does with one is "Connections" below.
+
+### Connections
+
+A refresh token the hospital returns at the callback is kept, encrypted, as a *connection*
+(`core_patientaccessconnection`), for the patient and that brand. It is used for two things only:
+
+- **Renewal within a pull.** A long pull outlives its access token (Oracle Health's last 570
+  seconds). The fetch renews the token shortly before it runs out, or after a 401, instead of
+  failing the pull. A rotated refresh token replaces the old one.
+- **A repeat pull after a failed one.** A pull that fails in a way a new attempt can fix (the
+  hospital's authorization ended, the download or a delivery kept failing) is run again by the
+  sweep, without the patient: 5, 15 and 30 minutes, then hourly, up to ten times, counted from
+  the last pull that succeeded. The patient is told it will be tried again, not asked to connect
+  again. A repeat pull checks consent before it asks the hospital for anything. Nothing else
+  starts a pull: a successful one schedules nothing.
+
+A connection ends when the hospital refuses its refresh token, when a newer sign-in to the same
+brand replaces it, or when the patient no longer consents any study to the data source, or is
+deleted. The last two are checked as soon as the consent or the patient row changes, and the
+sweep then revokes the token at the hospital (RFC 7009), when its SMART configuration lists a
+revocation endpoint; a revocation the hospital cannot take now is tried at each sweep for a day.
+An ended connection keeps its row for the record, without the token and without the hospital's
+id for the patient. Since the row is not a foreign key to the patient, it outlives the patient
+until its token is revoked.
 
 What the server holds to:
 
@@ -151,15 +209,19 @@ What the page shows:
   backend on a pull is required, so a pull to two backends can fail with one of them holding
   it; the page then says some of the records were sent, never that nothing was.
 - **Manage** lists each connected hospital with how its latest pull went: sent (with the count
-  and the date), sending now, or not finished, with a way to connect again. It reads the
-  patient's twenty newest pulls; a hospital with none among them is listed as connected.
+  and the date), sending now (with how far it has got and a link to its status screen, for a
+  patient who came back through the invitation link), not finished with a repeat pull on its
+  way, or not finished, with a way to connect again. It reads the patient's twenty newest pulls;
+  a hospital with none among them is listed as connected.
 
 ## The sweep
 
 A pull runs in a thread of the web process right after the patient returns from the hospital,
 and that thread also waits out and runs the pull's delivery retries. The sweep picks up what the
 web process cannot: a pull a restart, deploy or crash dropped (its lease lapses within a minute),
-and the cron container's own orphaned working directories and expired sign-in attempts.
+the cron container's own orphaned working directories and expired sign-in attempts, and the
+connections: it revokes the refresh tokens of ended ones, and starts the repeat pulls that are
+due (while no storage backend can be used, they wait for a later sweep).
 
 The sweep runs up to four pulls at once. It lasts as long as its pulls do: a pull whose delivery
 fails in the sweep is kept there, with its files, until its retries are done (about six
@@ -173,6 +235,14 @@ logs that the job is behind schedule while that lasts, which is expected.
 chart does not run the crontab**: a chart install needs a CronJob for the command (as it has
 for `ow_poll`), or dropped pulls are never resumed. The command exits at once when the pull is
 off or nothing is due.
+
+## Timeouts and retries
+
+Hospitals can be slow, so the fetch waits long: five minutes for a search page and twenty for a
+document, with up to eight retries of a timeout, a dropped connection, a 429 or a 5xx, waiting 5
+seconds and doubling up to five minutes (a `Retry-After` of up to ten minutes is honoured).
+Searches ask for pages of 100 unless the row's own query sets `_count`; a server that refuses the
+page size (a 400) is asked again without it. These are the engine's defaults for every vendor.
 
 ## What is kept, and what is not
 

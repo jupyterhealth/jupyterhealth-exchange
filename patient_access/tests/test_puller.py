@@ -384,3 +384,86 @@ def test_non_finite_numbers_from_the_ehr_become_null_and_are_logged(caplog):
     (o1,) = list(spool.iter_type("Observation"))
     assert o1["valueQuantity"]["value"] is None and o1["referenceRange"][0]["high"]["value"] is None
     assert "2 non-finite numbers replaced" in caplog.text
+
+
+# --- page size --------------------------------------------------------------------------------
+
+
+def paged_client(page_size=100):
+    return FhirClient(
+        ISS, SecretStr("tok"), source_settings(page_size=page_size).fetch, None, Clock(), policy=UrlPolicy()
+    )
+
+
+def labs_only(**job_overrides):
+    return job(
+        outcomes=[o for o in job().outcomes if o.label == "Labs"],
+        source=job().source.model_copy(update={"scopes_granted": ("patient/Observation.read",)}),
+        **job_overrides,
+    )
+
+
+def test_the_profile_pages_by_default_and_a_rows_own_count_wins():
+    from patient_access.core.profiles import USCDI_PROFILE
+    from patient_access.core.puller import search_url
+    from patient_access.core.source_settings import QuerySpec
+
+    assert USCDI_PROFILE.page_size == 100
+    spec = QuerySpec(
+        id="x", label="X", resource_type="Observation", scope="patient/Observation.read", query="Observation?_count=10"
+    )
+    assert search_url(ISS, spec, "p1", 100)[1]["_count"] == "10"
+
+
+@responses.activate
+def test_a_search_is_asked_in_pages_of_the_profiles_size():
+    responses.add(
+        responses.GET,
+        f"{ISS}/Observation",
+        match=[responses.matchers.query_param_matcher({"category": "laboratory", "patient": "p1", "_count": "100"})],
+        json=search([obs(1)], next_url=f"{ISS}/Observation?page=2"),
+    )
+    responses.add(
+        responses.GET,
+        f"{ISS}/Observation",
+        match=[responses.matchers.query_param_matcher({"page": "2"})],
+        json=search([obs(2)]),
+    )
+    j = labs_only()
+    assert fetch_resources(j, MemorySpoolHandle("s"), source_settings(page_size=100), paged_client(), lambda: None, LOG)
+    labs = j.outcomes[0]
+    assert (labs.status, labs.count, labs.pages) == (OutcomeStatus.OK, 2, 2)
+
+
+@responses.activate
+def test_a_server_that_refuses_the_page_size_is_asked_again_without_it():
+    responses.add(
+        responses.GET,
+        f"{ISS}/Observation",
+        match=[responses.matchers.query_param_matcher({"category": "laboratory", "patient": "p1", "_count": "100"})],
+        status=400,
+        json={"resourceType": "OperationOutcome", "issue": [{"code": "not-supported"}]},
+    )
+    responses.add(
+        responses.GET,
+        f"{ISS}/Observation",
+        match=[responses.matchers.query_param_matcher({"category": "laboratory", "patient": "p1"})],
+        json=search([obs(1), obs(2)]),
+    )
+    j = labs_only()
+    fetch_resources(j, MemorySpoolHandle("s"), source_settings(page_size=100), paged_client(), lambda: None, LOG)
+    labs = j.outcomes[0]
+    assert (labs.status, labs.count) == (OutcomeStatus.OK, 2) and len(responses.calls) == 2
+
+
+@responses.activate
+def test_a_400_on_a_later_page_or_an_unpaged_search_is_not_asked_again():
+    responses.add(
+        responses.GET,
+        f"{ISS}/Observation",
+        match=[responses.matchers.query_param_matcher({"category": "laboratory", "patient": "p1"})],
+        status=400,
+    )
+    j = labs_only()
+    fetch_resources(j, MemorySpoolHandle("s"), source_settings(), make_client(), lambda: None, LOG)
+    assert j.outcomes[0].status is OutcomeStatus.ERROR and len(responses.calls) == 1

@@ -1,4 +1,9 @@
-"""Fetch profiles in code: the USCDI query table and the per-vendor variations we know about."""
+"""The USCDI query table every vendor is pulled with.
+
+Each row's `id` is what JHE stores against it (a vendor's replacement search names its row by
+id), so it never changes once shipped; the label is for display and may. A vendor that answers a
+row differently gets a replacement search on its EhrVendor row (`vendors.vendor_settings`).
+"""
 
 from __future__ import annotations
 
@@ -9,50 +14,78 @@ from .vocab import Keep
 # DocumentReference: the clinical notes and the generated C-CDA).
 USCDI: tuple[QuerySpec, ...] = (
     QuerySpec(
-        label="Demographics", resource_type="Patient", query="Patient", scope="patient/Patient.read", single=True
+        id="demographics",
+        label="Demographics",
+        resource_type="Patient",
+        query="Patient",
+        scope="patient/Patient.read",
+        single=True,
     ),
-    QuerySpec(label="Conditions", resource_type="Condition", query="Condition", scope="patient/Condition.read"),
     QuerySpec(
+        id="conditions",
+        label="Conditions",
+        resource_type="Condition",
+        query="Condition",
+        scope="patient/Condition.read",
+    ),
+    QuerySpec(
+        id="medications",
         label="Medications",
         resource_type="MedicationRequest",
         query="MedicationRequest",
         scope="patient/MedicationRequest.read",
     ),
     QuerySpec(
+        id="medication-dispenses",
         label="Medication Dispenses",
         resource_type="MedicationDispense",
         query="MedicationDispense",
         scope="patient/MedicationDispense.read",
     ),
     QuerySpec(
+        id="allergies",
         label="Allergies",
         resource_type="AllergyIntolerance",
         query="AllergyIntolerance",
         scope="patient/AllergyIntolerance.read",
     ),
     QuerySpec(
-        label="Immunizations", resource_type="Immunization", query="Immunization", scope="patient/Immunization.read"
+        id="immunizations",
+        label="Immunizations",
+        resource_type="Immunization",
+        query="Immunization",
+        scope="patient/Immunization.read",
     ),
-    QuerySpec(label="Procedures", resource_type="Procedure", query="Procedure", scope="patient/Procedure.read"),
     QuerySpec(
+        id="procedures",
+        label="Procedures",
+        resource_type="Procedure",
+        query="Procedure",
+        scope="patient/Procedure.read",
+    ),
+    QuerySpec(
+        id="labs",
         label="Labs",
         resource_type="Observation",
         query="Observation?category=laboratory",
         scope="patient/Observation.read",
     ),
     QuerySpec(
+        id="vital-signs",
         label="Vital Signs",
         resource_type="Observation",
         query="Observation?category=vital-signs",
         scope="patient/Observation.read",
     ),
     QuerySpec(
+        id="diagnostic-reports",
         label="Diagnostic Reports",
         resource_type="DiagnosticReport",
         query="DiagnosticReport",
         scope="patient/DiagnosticReport.read",
     ),
     QuerySpec(
+        id="documents",
         label="Documents",
         resource_type="DocumentReference",
         query="DocumentReference?category=clinical-note",
@@ -65,6 +98,7 @@ USCDI: tuple[QuerySpec, ...] = (
     # summary-of-episode document type (eClinicalWorks, athenahealth). A server that files the
     # C-CDA among its clinical notes has already sent it in the row above.
     QuerySpec(
+        id="summary-documents",
         label="Summary Documents",
         resource_type="DocumentReference",
         query="DocumentReference?category=summary-document",
@@ -75,25 +109,38 @@ USCDI: tuple[QuerySpec, ...] = (
         keep=Keep.CCDA,
         scope="patient/DocumentReference.read",
     ),
-    QuerySpec(label="Encounters", resource_type="Encounter", query="Encounter", scope="patient/Encounter.read"),
     QuerySpec(
+        id="encounters",
+        label="Encounters",
+        resource_type="Encounter",
+        query="Encounter",
+        scope="patient/Encounter.read",
+    ),
+    QuerySpec(
+        id="care-plans",
         label="Care Plans",
         resource_type="CarePlan",
         query="CarePlan?category=assess-plan",
         scope="patient/CarePlan.read",
     ),
     QuerySpec(
-        label="Care Teams", resource_type="CareTeam", query="CareTeam?status=active", scope="patient/CareTeam.read"
+        id="care-teams",
+        label="Care Teams",
+        resource_type="CareTeam",
+        query="CareTeam?status=active",
+        scope="patient/CareTeam.read",
     ),
-    QuerySpec(label="Goals", resource_type="Goal", query="Goal", scope="patient/Goal.read"),
+    QuerySpec(id="goals", label="Goals", resource_type="Goal", query="Goal", scope="patient/Goal.read"),
     QuerySpec(
+        id="service-requests",
         label="Service Requests",
         resource_type="ServiceRequest",
         query="ServiceRequest",
         scope="patient/ServiceRequest.read",
     ),
-    QuerySpec(label="Devices", resource_type="Device", query="Device", scope="patient/Device.read"),
+    QuerySpec(id="devices", label="Devices", resource_type="Device", query="Device", scope="patient/Device.read"),
     QuerySpec(
+        id="questionnaire-responses",
         label="Questionnaire Responses",
         resource_type="QuestionnaireResponse",
         query="QuestionnaireResponse",
@@ -102,10 +149,3 @@ USCDI: tuple[QuerySpec, ...] = (
 )
 
 USCDI_PROFILE = FetchProfile(name="uscdi", queries=USCDI)
-
-# Epic: the USCDI table as published.
-EPIC_PROFILE = USCDI_PROFILE.model_copy(update={"name": "epic"})
-
-# The SMART reference server leaves DocumentReference.category empty; the clinical-note filter
-# would hide every note there.
-SMART_REFERENCE_PROFILE = USCDI_PROFILE.with_query("Documents", "DocumentReference", name="smart-reference")

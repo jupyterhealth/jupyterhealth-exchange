@@ -1,3 +1,4 @@
+from django import forms
 from django.contrib import admin
 from django.db import transaction
 
@@ -8,6 +9,7 @@ from core.models import (
     DataSourceSupportedScope,
     EhrBrand,
     EhrBrandLocation,
+    EhrClientKey,
     EhrVendor,
     FhirAuxResource,
     FhirSource,
@@ -19,6 +21,7 @@ from core.models import (
     Organization,
     Patient,
     PatientAccessAuthAttempt,
+    PatientAccessConnection,
     PatientAccessJob,
     PatientIdentifier,
     PatientInvitation,
@@ -318,15 +321,60 @@ class ClientDataSourceAdmin(admin.ModelAdmin):
     raw_id_fields = ("client", "data_source")
 
 
+class EhrVendorAdminForm(forms.ModelForm):
+    class Meta:
+        model = EhrVendor
+        fields = "__all__"
+
+    def clean_query_overrides(self):
+        from core.patient_access.vendor_rows import query_override_errors
+
+        value = self.cleaned_data["query_overrides"]
+        if errors := query_override_errors(value):
+            raise forms.ValidationError(errors)
+        return value
+
+
 @admin.register(EhrVendor)
 class EhrVendorAdmin(admin.ModelAdmin):
-    list_display = ("name", "ehr_client_id", "skip_type_checklist", "extra_scopes", "id")
+    form = EhrVendorAdminForm
+    list_display = (
+        "name",
+        "ehr_client_id",
+        "skip_type_checklist",
+        "extra_scopes",
+        "scope_version",
+        "client_type",
+        "id",
+    )
     search_fields = ("name",)
+
+
+@admin.register(EhrClientKey)
+class EhrClientKeyAdmin(admin.ModelAdmin):
+    """Read-only: keys are generated, imported and removed on the EHRs admin page. The encrypted
+    private key is never shown here."""
+
+    list_display = ("kid", "alg", "vendor", "brand", "has_private_key", "created")
+    list_filter = ("alg",)
+    search_fields = ("kid", "vendor__name", "brand__name")
+    exclude = ("private_key_encrypted",)
+    readonly_fields = ("vendor", "brand", "kid", "alg", "public_jwk", "has_private_key", "created")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    @admin.display(boolean=True, description="Private key held")
+    def has_private_key(self, obj):
+        return obj.has_private_key
 
 
 @admin.register(EhrBrand)
 class EhrBrandAdmin(admin.ModelAdmin):
-    list_display = ("name", "vendor", "fhir_base_url", "npi_type_2", "id")
+    list_display = ("name", "vendor", "fhir_base_url", "client_type_override", "npi_type_2", "id")
     search_fields = ("name", "fhir_base_url", "npi_type_2")
     list_filter = ("vendor",)
     raw_id_fields = ("vendor",)
@@ -453,3 +501,37 @@ class PatientAccessAuthAttemptAdmin(_PatientAccessReadOnly):
     search_fields = ("patient__id",)
     fields = ("patient", "created_at", "expires_at", "used_at")
     readonly_fields = ("created_at",)
+
+
+@admin.register(PatientAccessConnection)
+class PatientAccessConnectionAdmin(_PatientAccessReadOnly):
+    """A kept refresh token's record. Not deletable here: deleting the row would drop the token
+    without revoking it at the hospital; a connection ends through consent, the patient's
+    deletion, or the hospital refusing the token, and the sweep revokes it."""
+
+    list_display = ("id", "status", "patient_id", "brand", "retries", "next_retry_at", "created_at", "ended_at")
+    list_filter = ("status",)
+    search_fields = ("id", "patient_id")
+    # The page's fields, named one by one: `body` and `refresh_token_enc` are never among them.
+    fields = (
+        "id",
+        "status",
+        "patient_id",
+        "brand",
+        "retries",
+        "next_retry_at",
+        "last_job_id",
+        "ended_reason",
+        "created_at",
+        "updated_at",
+        "ended_at",
+    )
+    readonly_fields = ("brand", "updated_at")
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    @admin.display(description="health system")
+    def brand(self, obj):
+        source = obj.body.get("source") if isinstance(obj.body, dict) else None
+        return source.get("brand_name", "") if isinstance(source, dict) else ""

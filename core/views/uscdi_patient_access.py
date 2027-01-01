@@ -407,7 +407,7 @@ def _launch(request: Request, module: Module, patient: Patient, choice: LaunchRe
         return _refused(Reason.UNKNOWN_SELECTION, 400)
     vendor_name = selection.endpoint.vendor
     try:
-        source_settings = directory.source_settings(vendor_name)
+        source_settings = directory.source_settings(vendor_name, selection.brand.id)
     except KeyError:
         return _refused(Reason.NOT_CONFIGURED, 400)
     offered = directory.offered_scopes(vendor_name)
@@ -434,6 +434,7 @@ def _launch(request: Request, module: Module, patient: Patient, choice: LaunchRe
             http=http,
             clock=module.clock,
             allow_http=module.allow_http,
+            keyring=module.keyring,
         )
     response = Response({"authorize_url": auth.authorize_url})
     CallbackCookie.for_attempt(request, auth.state).set(response, cookie_value)
@@ -474,7 +475,7 @@ def _pull_setup(attempt: AuthAttempt) -> PullSetup | Reason:
         logger.warning("uscdi-patient-access callback: no pull created: %s", e)
         return Reason.NO_BACKEND
     try:
-        source_settings = directory.source_settings(attempt.selection.endpoint.vendor)
+        source_settings = directory.source_settings(attempt.selection.endpoint.vendor, attempt.selection.brand.id)
     except KeyError:
         return Reason.NOT_CONFIGURED
     return PullSetup(
@@ -510,6 +511,7 @@ def _finish(module: Module, attempt: AuthAttempt, token: TokenResponse, setup: P
             jobs=module.jobs,
             dispatcher=module.dispatcher,
             clock=module.clock,
+            connections=module.connections,
         )
 
 
@@ -546,6 +548,7 @@ def _callback(request: HttpRequest, state: str, cookie: CallbackCookie) -> HttpR
                 settings=setup.source_settings,
                 http=http,
                 clock=module.clock,
+                keyring=module.keyring,
             )
         job = _finish(module, attempt, token, setup)
     except FlowError as e:

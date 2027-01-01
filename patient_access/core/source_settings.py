@@ -4,10 +4,11 @@
       .registration  ClientRegistration   our app as registered with the vendor (phase 3)
       .fetch         FetchProfile         the query table, limits and document preferences (phase 4)
 
-Vendor knowledge (the profile, the scope version) is the same in every deployment and lives in
-code (`vendors.py`, `profiles.py`). The deployment's part is the client id, the scopes added to
-`BASE_SCOPES` and the type choice, which JHE reads off its EhrVendor row. Document *caps* are not
-here: they are runtime settings read once per attempt (`settings.py`).
+The query table is the engine's (`profiles.py`) and the same for every vendor. Everything that
+differs between vendors comes from JHE's EhrVendor row and is put together by
+`vendors.vendor_settings`: the client id, how the token request authenticates, the scopes added to
+`BASE_SCOPES`, the scope version, the type choice and replacement searches for rows of the table.
+Document *caps* are not here: they are runtime settings read once per attempt (`settings.py`).
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from typing import Self
 
 from pydantic import model_validator
 
+from .credentials import PUBLIC, AuthMethod
 from .models import DocumentSource, Value
 from .scopes import Access, Context, Permission, ScopeSet, constraints_of
 from .vocab import Keep, ScopeVersion, TypeChoice
@@ -33,6 +35,7 @@ def to_v2(scope: str) -> str:
 class QuerySpec(Value):
     """One row of the query table: what to GET and which scope gates it."""
 
+    id: str  # stable: JHE stores it (a vendor's replacement search names its row by id)
     label: str
     resource_type: str
     query: str  # "Observation?category=laboratory"; "Patient" with single=True is an instance read
@@ -76,31 +79,51 @@ class DocumentProfile(Value):
     prefer: tuple[str, ...] = ("text/plain", "text/html", "application/pdf", "text/rtf", "application/xml")
     # How long to wait for a document's first byte. Longer than a search's: a generated C-CDA is
     # built when it is asked for, and Oracle Health takes 20 to 30 seconds over a large record.
-    timeout_seconds: float = 120.0
+    timeout_seconds: float = 1200.0  # 10x for slow EHRs; temporary, until timeouts are per vendor
 
 
 class FetchProfile(Value):
     name: str
     queries: tuple[QuerySpec, ...]
-    page_cap: int = 200
-    page_size: int | None = None  # adds _count when set
-    timeout_seconds: float = 30.0
-    max_retries: int = 3
+    # Searches are paged: one request for a large record's whole list can take minutes (Oracle
+    # Health's sandbox: 4,409 Conditions in one 162-second answer), and a page is saved as it
+    # comes. The cap is per row: page_cap x page_size resources at most.
+    page_cap: int = 1000
+    page_size: int | None = 100  # adds _count, unless the row's query sets its own
+    # 10x for slow EHRs (Oracle Health's sandbox ran Condition searches past 30 s); temporary,
+    # until timeouts are set per vendor.
+    timeout_seconds: float = 300.0
+    max_retries: int = 8  # with waits growing to 5 minutes: a slow EHR is waited for
     documents: DocumentProfile = DocumentProfile()
 
-    def with_query(self, label: str, query: str, *, name: str) -> FetchProfile:
-        """A derived profile with one row's query replaced."""
-        if label not in {q.label for q in self.queries}:
-            raise KeyError(f"profile {self.name!r} has no row {label!r}")
-        rows = tuple(q.model_copy(update={"query": query}) if q.label == label else q for q in self.queries)
-        return self.model_copy(update={"name": name, "queries": rows})
+    @model_validator(mode="after")
+    def _row_ids_are_unique(self) -> Self:
+        ids = [q.id for q in self.queries]
+        if len(ids) != len(set(ids)):
+            raise ValueError(f"profile {self.name!r} repeats a row id")
+        return self
+
+    def with_query(self, row_id: str, query: str) -> FetchProfile:
+        """This profile with one row's search replaced. The row keeps its fallback routes, less any
+        the same as the new search, which would only send the same request twice."""
+        if row_id not in {q.id for q in self.queries}:
+            raise KeyError(f"profile {self.name!r} has no row {row_id!r}")
+        rows = tuple(
+            q.model_copy(update={"query": query, "alternatives": tuple(a for a in q.alternatives if a != query)})
+            if q.id == row_id
+            else q
+            for q in self.queries
+        )
+        return self.model_copy(update={"queries": rows})
 
 
 class ClientRegistration(Value):
-    """Our app as registered with one vendor in one environment. A public client: PKCE, no secret."""
+    """Our app as registered with one vendor in one environment. PKCE always; `methods` says how
+    the token request authenticates, in preference order (a public client sends only its id)."""
 
     vendor: str
     client_id: str
+    methods: tuple[AuthMethod, ...] = (PUBLIC,)
     base_scopes: tuple[str, ...] = BASE_SCOPES
     scope_version: ScopeVersion = ScopeVersion.V1
 
@@ -109,9 +132,10 @@ class ClientRegistration(Value):
         return to_v2(scope) if self.scope_version is ScopeVersion.V2 else scope
 
     def scopes(self, resource_scopes: list[str] | tuple[str, ...]) -> tuple[str, ...]:
-        """Base scopes plus the given resource scopes, in this registration's scope form."""
-        out: list[str] = list(self.base_scopes)
-        for s in map(self.spelled, resource_scopes):
+        """Base scopes plus the given resource scopes, all in this registration's scope form (a
+        vendor row's extra scopes are among the base ones, and `patient/Binary.read` is one)."""
+        out: list[str] = []
+        for s in map(self.spelled, (*self.base_scopes, *resource_scopes)):
             if s not in out:
                 out.append(s)
         return tuple(out)

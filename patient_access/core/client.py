@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -25,6 +26,7 @@ from urllib.parse import urljoin, urlsplit
 import requests
 from pydantic import SecretStr
 
+from .http import MAX_RETRY_AFTER, RETRY_STATUSES, RetryAfterTooLong, backoff_wait
 from .http import session as http_session
 from .lease import Lease
 from .source_settings import FetchProfile
@@ -139,28 +141,65 @@ class FhirClient:
         lease: Lease | None = None,
         *,
         policy: UrlPolicy,
+        renew: Callable[[], tuple[SecretStr, datetime] | None] | None = None,
     ) -> None:
+        """`renew`: called when the token is about to expire, or after the EHR refused it; returns
+        a new token and its expiry, or None when it cannot (the fetch then ends with TokenExpired
+        or Unauthorized, as without it)."""
         # No default policy: the host chooses whether host names are resolved before a URL is
         # allowed (JHE's does), and a default here would be the weaker choice made silently.
         self.base = base.rstrip("/")
         self.profile = profile
         self.expires_at = expires_at
         self.clock = clock
-        self.http = http or http_session(profile.max_retries)
-        # Document downloads get no read retries: a stuck on-demand C-CDA would otherwise hold the
-        # worker for (retries + 1) x the document timeout and run the token out.
-        self.document_http = http or http_session(profile.max_retries, read_retries=0)
+        # With renewal, read-timeout and status retries are this client's own (`_get`), so the
+        # token is checked, and renewed, before every try: urllib3's would resend one header for
+        # as long as its retries take, and a slow EHR's retries outlast Oracle Health's
+        # 570-second tokens. Without renewal there is nothing to renew, and urllib3 retries.
+        own = renew is not None
+        self.http = http or http_session(
+            profile.max_retries, read_retries=0 if own else None, status_retries=0 if own else None
+        )
+        # Document downloads get fewer read retries than searches: a stuck on-demand C-CDA holds
+        # the worker for (retries + 1) x the document timeout. Two, so a slow one still gets a
+        # second and third chance.
+        self.document_http = http or http_session(
+            profile.max_retries, read_retries=0 if own else 2, status_retries=0 if own else None
+        )
+        self.sleep: Callable[[float], None] = time.sleep
         self.lease = lease
         self.policy = policy
         self._origin = origin(self.base)
         self._auth = {"Authorization": f"Bearer {token.get_secret_value()}"}
+        self._renew = renew
+        self._issued_at = clock()
         self.requests = 0
+
+    def _margin(self) -> timedelta:
+        """How long before expiry to renew. Without renewal, the fixed margin. With it, as long as
+        one request may take (a token that runs out mid-request gets a 401), but never more than
+        half the token's life, so a short-lived token is not renewed before every request."""
+        if self._renew is None or self.expires_at is None:
+            return EXPIRY_MARGIN
+        request = timedelta(seconds=self.profile.timeout_seconds)
+        half_life = (self.expires_at - self._issued_at) / 2
+        return max(EXPIRY_MARGIN, min(request, half_life))
+
+    def _renewed(self) -> bool:
+        renewed = self._renew() if self._renew is not None else None
+        if renewed is None:
+            return False
+        token, self.expires_at = renewed
+        self._issued_at = self.clock()
+        self._auth = {"Authorization": f"Bearer {token.get_secret_value()}"}
+        return True
 
     def ensure_valid(self) -> None:
         if self.lease is not None:
             self.lease.check()
-        if self.expires_at is not None and self.clock() >= self.expires_at - EXPIRY_MARGIN:
-            raise TokenExpired()
+        if self.expires_at is not None and self.clock() >= self.expires_at - self._margin():
+            if not self._renewed():
+                raise TokenExpired()
 
     def absolute(self, url: str) -> str:
         """`url` made absolute against the server and checked by the policy (`RefusedUrl`)."""
@@ -177,7 +216,69 @@ class FhirClient:
         http: requests.Session | None = None,
     ) -> requests.Response:
         """One GET with the token, following redirects itself: each hop passes the policy, and the
-        token stays behind when the host changes or https drops to http."""
+        token stays behind when the host changes or https drops to http.
+
+        With renewal, retries are here: a timeout, a dropped connection or a 429/5xx is retried up
+        to the profile's `max_retries` (documents: 2 timeouts) with growing waits, the token checked
+        before each try. A 401 renews the token and tries again, since a slow server may have let
+        it run out; 401s straight after renewals are retried with the same waits and limit as a
+        5xx, so only a token the EHR keeps refusing ends the fetch."""
+        if self._renew is None:
+            return self._get_once(url, params, accept, stream, timeout, http)
+        retries = 2 if stream else self.profile.max_retries
+        tried, refused_after_renewal = 0, False
+        while True:
+            try:
+                r = self._get_once(url, params, accept, stream, timeout, http)
+            except Unauthorized:
+                if refused_after_renewal:
+                    if tried >= self.profile.max_retries:
+                        raise
+                    self._wait(tried, None)
+                    tried += 1
+                if not self._renewed():
+                    raise
+                refused_after_renewal = True
+                continue
+            except (requests.Timeout, requests.ConnectionError):
+                if tried >= retries:
+                    raise
+                self._wait(tried, None)
+                tried += 1
+                continue
+            refused_after_renewal = False
+            if r.status_code in RETRY_STATUSES and tried < max(retries, self.profile.max_retries):
+                retry_after = r.headers.get("Retry-After")
+                r.close()
+                self._wait(tried, retry_after)
+                tried += 1
+                continue
+            return r
+
+    def _wait(self, tried: int, retry_after: str | None) -> None:
+        """Sleep before a retry: the server's Retry-After when it gives seconds (refused past
+        MAX_RETRY_AFTER, as urllib3's own retries do), else the growing backoff."""
+        wait = backoff_wait(tried)
+        if retry_after is not None:
+            try:
+                asked = float(retry_after)
+            except ValueError:
+                asked = None
+            if asked is not None:
+                if asked > MAX_RETRY_AFTER:
+                    raise RetryAfterTooLong(f"the server asked to retry after {asked:.0f} s")
+                wait = max(asked, 0.0)
+        self.sleep(wait)
+
+    def _get_once(
+        self,
+        url: str,
+        params: Mapping[str, str] | None,
+        accept: str,
+        stream: bool,
+        timeout: float | None,
+        http: requests.Session | None,
+    ) -> requests.Response:
         full = self.absolute(url)
         self.ensure_valid()
         headers: dict[str, str] = {**self._auth, "Accept": accept}

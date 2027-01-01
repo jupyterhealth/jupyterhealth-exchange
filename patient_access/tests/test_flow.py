@@ -336,3 +336,154 @@ def test_discovery_is_cached_per_server_for_a_day(monkeypatch):
         smart.discover(ISS, session)  # expired: fetched again
         assert len(rsps.calls) == 3
     clear_discovery_cache()
+
+
+class Keys:
+    def kids(self):
+        return frozenset({"k1"})
+
+    def public_jwks(self):
+        return {"keys": []}
+
+    def sign(self, kid, claims, alg):
+        return f"signed:{kid}:{alg}:{claims['aud']}"
+
+
+class Secrets:
+    def has(self, name):
+        return name == "s1"
+
+    def get(self, name):
+        return "the-secret"
+
+
+def test_an_auth_method_says_what_it_needs():
+    from patient_access.core.credentials import AuthMethod, AuthMethodName
+
+    with pytest.raises(ValueError, match="kid"):
+        AuthMethod(method=AuthMethodName.PRIVATE_KEY_JWT)
+    with pytest.raises(ValueError, match="secret"):
+        AuthMethod(method=AuthMethodName.CLIENT_SECRET_POST)
+
+
+def test_the_keyring_chooses_the_first_method_it_can_satisfy():
+    from patient_access.core.credentials import (
+        PUBLIC,
+        PUBLIC_ONLY,
+        AuthMethod,
+        AuthMethodName,
+        CredentialError,
+        Keyring,
+    )
+
+    jwt = AuthMethod(method=AuthMethodName.PRIVATE_KEY_JWT, kid="k1")
+    unknown_kid = AuthMethod(method=AuthMethodName.PRIVATE_KEY_JWT, kid="nope")
+    keyring = Keyring(Keys(), Secrets())
+    assert keyring.choose((unknown_kid, jwt, PUBLIC)) == jwt
+    assert PUBLIC_ONLY.choose((jwt, PUBLIC)) == PUBLIC
+    with pytest.raises(CredentialError):
+        PUBLIC_ONLY.choose((jwt,))
+
+
+@pytest.mark.parametrize("method", ["public", "client_secret_basic", "client_secret_post", "private_key_jwt"])
+def test_the_token_request_authenticates_the_way_the_launch_chose(method):
+    from patient_access.core.credentials import AuthMethod, AuthMethodName, Keyring
+    from patient_access.core.smart import client_auth
+
+    chosen = AuthMethod(
+        method=AuthMethodName(method),
+        kid="k1" if method == "private_key_jwt" else None,
+        secret="s1" if method.startswith("client_secret") else None,
+    )
+    registration = source_settings().registration.model_copy(update={"methods": (chosen,)})
+    attempt = consumed_attempt(Clock()).model_copy(update={"auth_method": chosen.method, "key_id": chosen.kid})
+    fields, basic = client_auth(
+        attempt.auth_method, attempt.key_id, attempt.token_endpoint, registration, Keyring(Keys(), Secrets())
+    )
+    expected = {
+        "public": ({"client_id": "client-1"}, None),
+        "client_secret_basic": ({}, ("client-1", "the-secret")),
+        "client_secret_post": ({"client_id": "client-1", "client_secret": "the-secret"}, None),
+    }
+    if method in expected:
+        assert (fields, basic) == expected[method]
+    else:
+        assert fields["client_assertion"] == f"signed:k1:RS384:{TOKEN}" and basic is None
+
+
+def confidential(method_kid="k1", alg="RS384"):
+    from patient_access.core.credentials import AuthMethod, AuthMethodName
+
+    jwt = AuthMethod(method=AuthMethodName.PRIVATE_KEY_JWT, kid=method_kid, alg=alg)
+    s = source_settings()
+    return s.model_copy(update={"registration": s.registration.model_copy(update={"methods": (jwt,)})})
+
+
+def test_the_launch_records_the_method_it_chose_and_the_exchange_signs_with_it(discovery):
+    from patient_access.core.credentials import Keyring
+
+    keyring = Keyring(Keys(), Secrets())
+    clock = Clock()
+    attempts = MemoryAttemptStore(clock)
+    auth = start_upstream_auth(
+        patient_id=40001,
+        data_source_id=3,
+        callback_cookie_sha256=COOKIE_SHA256,
+        selection=SELECTION,
+        settings=confidential(),
+        scopes=("patient/Observation.read",),
+        scopes_declined=(),
+        redirect_uri="https://jhe.example.org/callback",
+        attempts=attempts,
+        http=requests.Session(),
+        clock=clock,
+        keyring=keyring,
+    )
+    attempt = begin_callback(auth.state, attempts)
+    assert (attempt.auth_method, attempt.key_id) == (AuthMethodName.PRIVATE_KEY_JWT, "k1")
+    discovery.add(
+        responses.POST,
+        TOKEN,
+        json={"access_token": "t", "token_type": "Bearer", "patient": "p1", "refresh_token": "rt"},
+    )
+    token = exchange(attempt, clock, settings=confidential(), keyring=keyring)
+    body = parse_qs(discovery.calls[-1].request.body)
+    assert body["client_assertion"] == [f"signed:k1:RS384:{TOKEN}"] and "client_id" not in body
+    assert body["client_assertion_type"] == ["urn:ietf:params:oauth:client-assertion-type:jwt-bearer"]
+    assert token.refresh_token.get_secret_value() == "rt"
+
+
+def test_a_launch_the_deployment_holds_no_key_for_is_not_configured(discovery):
+    with pytest.raises(FlowError) as e:
+        launch(MemoryAttemptStore(), Clock(), settings=confidential())  # the public-only keyring
+    assert e.value.kind is FlowErrorKind.NOT_CONFIGURED
+
+
+def test_a_server_that_does_not_take_the_keys_algorithm_refuses_the_launch(discovery):
+    from patient_access.core.credentials import Keyring
+
+    discovery.replace(
+        responses.GET,
+        f"{ISS}/.well-known/smart-configuration",
+        json={
+            "authorization_endpoint": AUTHORIZE,
+            "token_endpoint": TOKEN,
+            "token_endpoint_auth_signing_alg_values_supported": ["ES384"],
+        },
+    )
+    with pytest.raises(FlowError) as e:
+        start_upstream_auth(
+            patient_id=40001,
+            data_source_id=3,
+            callback_cookie_sha256=COOKIE_SHA256,
+            selection=SELECTION,
+            settings=confidential(),
+            scopes=("patient/Observation.read",),
+            scopes_declined=(),
+            redirect_uri="https://jhe.example.org/callback",
+            attempts=MemoryAttemptStore(),
+            http=requests.Session(),
+            clock=Clock(),
+            keyring=Keyring(Keys(), Secrets()),
+        )
+    assert e.value.kind is FlowErrorKind.SIGN_IN_UNAVAILABLE

@@ -69,7 +69,7 @@ class DocumentCaps(Value):
     max_binary_json_bytes: int = Field(default=16 * MiB, ge=0)
     # One document's download may take at most this long, however slowly the server sends it
     # (a read timeout alone never ends a server that drips a byte at a time).
-    max_seconds_each: float = Field(default=600.0, gt=0)
+    max_seconds_each: float = Field(default=6000.0, gt=0)  # 10x for slow EHRs; temporary
 
 
 class BundleSettings(Value):

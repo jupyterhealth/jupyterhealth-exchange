@@ -1,8 +1,8 @@
 """Tests for the EHRs admin API: /api/v1/ehr_vendors, superuser-only like /api/v1/practitioners.
 
-EhrVendor is the only thing this API lets an admin edit -- EhrBrand/EhrBrandLocation are
-read-only, nested under their vendor for display (managed by manage.py import_ehr_brands and
-the plain Django admin instead).
+A vendor's detail lists its brands and their locations, read-only: those are edited at
+/api/v1/ehr_brands and /api/v1/ehr_brand_locations (test_ehr_brand_api.py), and most come from
+manage.py import_ehr_brands.
 """
 
 import pytest
@@ -176,3 +176,87 @@ def test_migration_0053_sets_the_known_vendors_sign_in_settings_and_keeps_an_ope
     assert by_name["Epic Production"] == EhrVendor.EPIC_DEFAULTS
     assert by_name["Oracle Health Sandbox"].extra_scopes == "profile patient/Binary.read"
     assert by_name["Other EHR"] == SignInSettings()
+
+
+def test_superuser_can_set_the_scope_version_and_query_overrides(superuser_client, vendor):
+    overrides = [{"row": "summary-documents", "query": "DocumentReference/$docref"}]
+    r = superuser_client.patch(f"{URL}/{vendor.id}", {"scopeVersion": "v2", "queryOverrides": overrides})
+    assert r.status_code == 200, r.text
+    vendor.refresh_from_db()
+    assert vendor.scope_version == "v2" and vendor.query_overrides == overrides
+    row = next(row for row in superuser_client.get(URL).json()["results"] if row["id"] == vendor.id)
+    assert row["scopeVersion"] == "v2" and row["queryOverrides"] == overrides
+
+
+def test_a_new_vendor_gets_v1_and_no_overrides(superuser_client):
+    r = superuser_client.post(URL, {"name": "Cerner"})
+    assert r.status_code == 201, r.text
+    assert r.json()["scopeVersion"] == "v1" and r.json()["queryOverrides"] == []
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        [{"row": "documents", "query": "Observation"}],  # off the row's resource type
+        [{"row": "documents", "query": "https://evil.example/DocumentReference"}],
+        [{"row": "documents", "query": "DocumentReference/%2e%2e/Observation"}],
+        [{"row": "documents", "query": "DocumentReference?date=ge2020&date=le2021"}],
+        [{"row": "no-such-row", "query": "DocumentReference"}],
+        [{"row": "documents", "query": "DocumentReference"}, {"row": "documents", "query": "DocumentReference"}],
+        [{"row": "documents"}],
+        {"documents": "DocumentReference"},
+    ],
+)
+def test_a_bad_query_override_is_refused(superuser_client, vendor, overrides):
+    r = superuser_client.patch(f"{URL}/{vendor.id}", {"queryOverrides": overrides})
+    assert r.status_code == 400, r.text
+    assert "queryOverrides" in r.json()
+    vendor.refresh_from_db()
+    assert vendor.query_overrides == []
+
+
+def test_an_unknown_scope_version_is_refused(superuser_client, vendor):
+    r = superuser_client.patch(f"{URL}/{vendor.id}", {"scopeVersion": "v3"})
+    assert r.status_code == 400, r.text
+
+
+def test_the_django_admin_form_refuses_a_bad_override(vendor):
+    from core.admin import EhrVendorAdminForm
+
+    data = {"name": vendor.name, "scope_version": "v1", "extra_scopes": "", "client_type": "public"}
+    bad = EhrVendorAdminForm(
+        {**data, "query_overrides": '[{"row": "documents", "query": "Observation"}]'}, instance=vendor
+    )
+    assert not bad.is_valid() and "must be DocumentReference" in str(bad.errors["query_overrides"])
+    good = EhrVendorAdminForm(
+        {**data, "query_overrides": '[{"row": "documents", "query": "DocumentReference"}]'}, instance=vendor
+    )
+    assert good.is_valid(), good.errors
+
+
+def test_the_smart_sandbox_defaults_carry_its_documents_override():
+    """What import_ehr_brands gives a new row of that name (EhrVendor.defaults_for)."""
+    assert EhrVendor.defaults_for(EhrVendor.SMART_SANDBOX).query_overrides == [
+        {"row": "documents", "query": "DocumentReference"}
+    ]
+    EhrVendor.defaults_for(EhrVendor.SMART_SANDBOX).query_overrides.clear()  # a copy each time
+    assert EhrVendor.defaults_for(EhrVendor.SMART_SANDBOX).query_overrides
+
+
+def test_migration_0059_gives_a_smart_sandbox_row_its_override_and_keeps_an_operators(db):
+    import importlib
+
+    from django.apps import apps as django_apps
+
+    migration = importlib.import_module("core.migrations.0059_ehrvendor_scope_version_query_overrides")
+    EhrVendor.objects.create(name="SMART Sandbox")
+    EhrVendor.objects.create(name="Epic Production")
+    migration.set_smart_sandbox_overrides(django_apps, None)
+    assert EhrVendor.objects.get(name="SMART Sandbox").query_overrides == [
+        {"row": "documents", "query": "DocumentReference"}
+    ]
+    assert EhrVendor.objects.get(name="Epic Production").query_overrides == []
+    mine = [{"row": "documents", "query": "DocumentReference?category=notes"}]
+    EhrVendor.objects.filter(name="SMART Sandbox").update(query_overrides=mine)
+    migration.set_smart_sandbox_overrides(django_apps, None)
+    assert EhrVendor.objects.get(name="SMART Sandbox").query_overrides == mine

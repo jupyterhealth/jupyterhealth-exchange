@@ -1,61 +1,101 @@
-"""The vendor registry: the query table each EHR vendor is pulled with, the same in every deployment.
+"""One vendor's SourceSettings, built from what JHE's `EhrVendor` row says.
 
-A deployment's part is its client id per vendor and environment, plus what that vendor's sign-in
-needs beyond the standard (scopes added to the base set, and whether the vendor's own screen asks
-the patient which record types to share). JHE reads both off its `EhrVendor` row. An entry here is
-only for a vendor whose query table differs: a profile in `profiles.py` and tests. Any other
-vendor is pulled with `STANDARD`.
+Every vendor is pulled with the one USCDI query table (`profiles.py`). What differs between vendors
+is set on the row, so an operator can change it on the EHRs admin page without a release: the
+client id, how the token request authenticates, scopes added to the base set, the SMART scope
+version, whether the vendor's own screen asks the patient which record types to share, and
+replacement searches for individual rows of the query table, keyed by the row's `id`.
+
+A replacement search is free text an operator types, so `check_query_override` accepts only a
+search that stays on its row's resource type, relative to the vendor's FHIR base, and is sent as
+written. JHE calls it when the row is saved. `vendor_settings` calls it again, since a stored search
+can stop passing (a row id retired, the check tightened, a row written without JHE's check): it
+then drops that override, logs it and pulls the row's own search, so one bad value never stops a
+vendor's sign-ins or pulls.
 """
 
 from __future__ import annotations
 
+import logging
+import re
 from collections.abc import Mapping
-from enum import StrEnum
-from types import MappingProxyType
+from urllib.parse import parse_qsl
 
-from .models import Value
-from .profiles import EPIC_PROFILE, SMART_REFERENCE_PROFILE, USCDI_PROFILE
-from .source_settings import BASE_SCOPES, ClientRegistration, FetchProfile, SourceSettings
+from .credentials import PUBLIC, AuthMethod
+from .profiles import USCDI_PROFILE
+from .source_settings import BASE_SCOPES, ClientRegistration, FetchProfile, QuerySpec, SourceSettings
 from .vocab import ScopeVersion, TypeChoice
 
+log = logging.getLogger(__name__)
 
-class VendorKey(StrEnum):
-    STANDARD = "standard"  # any vendor without an entry of its own: the USCDI table as published
-    EPIC = "epic"
-    SMART_REFERENCE = "smart-reference"  # the SMART Health IT sandbox: dev and end-to-end runs
+# What may follow the resource type in a replacement search's path: nothing, or one operation
+# (`DocumentReference/$docref`). An allow-list, so no spelling of a step out of the path gets by.
+_OPERATION = re.compile(r"(/\$[A-Za-z][A-Za-z0-9-]*)?")
 
 
-class Vendor(Value):
-    key: VendorKey
-    fetch: FetchProfile
-    scope_version: ScopeVersion = ScopeVersion.V1
+def overridable_rows(profile: FetchProfile = USCDI_PROFILE) -> tuple[QuerySpec, ...]:
+    """The rows a vendor row may give a replacement search, in table order. An instance read (the
+    patient's own Patient resource) is left out: it has no search to replace."""
+    return tuple(q for q in profile.queries if not q.single)
 
-    def settings(
-        self,
-        *,
-        vendor_name: str,
-        client_id: str,
-        extra_scopes: tuple[str, ...] = (),
-        type_choice: TypeChoice = TypeChoice.HOST,
-    ) -> SourceSettings:
-        """This vendor's settings for one registration (JHE's vendor row name, its client id, and
-        what the row says the vendor's sign-in needs)."""
-        return SourceSettings(
-            registration=ClientRegistration(
-                vendor=vendor_name,
-                client_id=client_id,
-                base_scopes=tuple(dict.fromkeys((*BASE_SCOPES, *extra_scopes))),
-                scope_version=self.scope_version,
-            ),
-            fetch=self.fetch,
-            type_choice=type_choice,
+
+def check_query_override(row_id: str, query: str, profile: FetchProfile = USCDI_PROFILE) -> None:
+    """Raise ValueError unless `query` may replace the search of the row whose id is `row_id`.
+
+    - The path must be the row's resource type, optionally followed by one `/$operation`. The row's
+      scope is what decides whether it runs, so `Observation` under the Documents row would pull
+      Observations on a DocumentReference grant; and nothing else in the path can step out of the
+      FHIR base, however it is encoded.
+    - A parameter may appear only once, because the request carries one value per name (see
+      `puller.search_url`) and the check must judge what is sent.
+    The messages never repeat the input, so JHE can show them as they are."""
+    row = next((q for q in overridable_rows(profile) if q.id == row_id), None)
+    if row is None:
+        raise ValueError("Unknown query row; pick one from the list.")
+    if not query or any(c.isspace() for c in query) or "#" in query:
+        raise ValueError(f"The {row.label} search must be non-empty, with no spaces or #.")
+    path, _, params = query.partition("?")
+    rest = path.removeprefix(row.resource_type)
+    if rest == path or not _OPERATION.fullmatch(rest):
+        raise ValueError(
+            f"The {row.label} search must be {row.resource_type}, optionally followed by /$operation, "
+            f"then the parameters (e.g. {row.query})."
         )
+    names = [name for name, _ in parse_qsl(params, keep_blank_values=True)]
+    if len(names) != len(set(names)):
+        raise ValueError(f"The {row.label} search names a parameter more than once.")
 
 
-VENDORS: Mapping[VendorKey, Vendor] = MappingProxyType(
-    {
-        VendorKey.STANDARD: Vendor(key=VendorKey.STANDARD, fetch=USCDI_PROFILE),
-        VendorKey.EPIC: Vendor(key=VendorKey.EPIC, fetch=EPIC_PROFILE),
-        VendorKey.SMART_REFERENCE: Vendor(key=VendorKey.SMART_REFERENCE, fetch=SMART_REFERENCE_PROFILE),
-    }
-)
+def vendor_settings(
+    *,
+    vendor_name: str,
+    client_id: str,
+    extra_scopes: tuple[str, ...] = (),
+    type_choice: TypeChoice = TypeChoice.HOST,
+    scope_version: ScopeVersion = ScopeVersion.V1,
+    query_overrides: Mapping[str, str] | None = None,
+    profile: FetchProfile = USCDI_PROFILE,
+    methods: tuple[AuthMethod, ...] = (PUBLIC,),
+) -> SourceSettings:
+    """One vendor's settings: its row (`query_overrides` is row id -> replacement search) applied
+    to the query table. An override `check_query_override` refuses is dropped and logged, and its
+    row keeps its own search."""
+    fetch = profile
+    for row_id, query in (query_overrides or {}).items():
+        try:
+            check_query_override(row_id, query, profile)
+        except ValueError as e:
+            log.warning("vendor %r: query override for row %r ignored: %s", vendor_name, row_id, e)
+            continue
+        fetch = fetch.with_query(row_id, query)
+    return SourceSettings(
+        registration=ClientRegistration(
+            vendor=vendor_name,
+            client_id=client_id,
+            methods=methods,
+            base_scopes=tuple(dict.fromkeys((*BASE_SCOPES, *extra_scopes))),
+            scope_version=scope_version,
+        ),
+        fetch=fetch,
+        type_choice=type_choice,
+    )

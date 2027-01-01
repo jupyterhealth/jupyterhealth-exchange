@@ -1,6 +1,7 @@
-"""The engine's two stores over JHE's tables, claiming included. The edge where rows become
-engine models: each row's `body` is the model's JSON; the secrets are an encrypted column; the
-patient, source and data source are real foreign keys."""
+"""The engine's stores over JHE's tables, claiming included. The edge where rows become engine
+models: each row's `body` is the model's JSON; the secrets are an encrypted column; a job's
+patient, source and data source are real foreign keys (a connection's patient is not: its token
+is revoked after the patient is gone)."""
 
 from __future__ import annotations
 
@@ -12,14 +13,24 @@ from datetime import datetime, timedelta
 from cryptography.fernet import InvalidToken
 from django.db import transaction
 from django.db.models import DateTimeField, DurationField, ExpressionWrapper, F, Q, Value
+from django.db.models.expressions import RawSQL
 from django.db.models.functions import Now
 from django.utils import timezone
 from pydantic import SecretStr, ValidationError
 
-from core.models import PatientAccessAuthAttempt, PatientAccessJob
+from core.models import PatientAccessAuthAttempt, PatientAccessConnection, PatientAccessJob
 from patient_access.core.interfaces import JobGone, JobUnreadable, state_sha256
 from patient_access.core.lease import Lease, LeaseLost
-from patient_access.core.models import TERMINAL_STATUSES, AuthAttempt, Credentials, Job, JobId, JobStatus
+from patient_access.core.models import (
+    TERMINAL_STATUSES,
+    AuthAttempt,
+    Connection,
+    ConnectionStatus,
+    Credentials,
+    Job,
+    JobId,
+    JobStatus,
+)
 from patient_access.core.vocab import FailureCause, FailureKind
 
 from .crypto import Crypto
@@ -300,3 +311,154 @@ class OrmJobStore:
             .values_list("working_dir", flat=True)
         )
         return frozenset(str(r) for r in refs if r)
+
+
+_ACTIVE = ConnectionStatus.ACTIVE.value
+_ENDING = ConnectionStatus.ENDING.value
+# An ended connection keeps its row for the record, but not the hospital's id for the patient.
+_WITHOUT_EHR_PATIENT_ID = RawSQL("jsonb_set(body, '{source,ehr_patient_id}', 'null'::jsonb)", [])
+
+
+class OrmConnectionStore:
+    """Connections as rows; the refresh token encrypted. Every change is one conditional UPDATE
+    (`ConnectionStore`), so concurrent writers cannot undo each other."""
+
+    def __init__(self, crypto: Crypto) -> None:
+        self.crypto = crypto
+
+    def _connection(self, row: PatientAccessConnection) -> Connection:
+        body = row.body if isinstance(row.body, dict) else {}
+        try:
+            token = self.crypto.decrypt(row.refresh_token_enc) if row.refresh_token_enc else None
+        except InvalidToken:
+            # Its encryption key is gone from the settings: the token cannot be used or revoked.
+            log.warning("connection %s: refresh token no longer decrypts; treated as held by none", row.id)
+            token = None
+        return Connection.model_validate(
+            {
+                "id": row.id,
+                "participant": body.get("participant"),
+                "source": body.get("source"),
+                "status": row.status,
+                "refresh_token": token,
+                "revoke": row.revoke,
+                "ended_reason": row.ended_reason or None,
+                "retries": row.retries,
+                "next_retry_at": row.next_retry_at,
+                "last_job_id": row.last_job_id,
+                "created_at": row.created_at,
+                "updated_at": row.updated_at,
+                "ended_at": row.ended_at,
+            }
+        )
+
+    @staticmethod
+    def _ended(reason: str, now: datetime) -> dict[str, object]:
+        return {
+            "status": ConnectionStatus.ENDED.value,
+            "refresh_token_enc": "",
+            "revoke": False,
+            "ended_reason": reason[:200],
+            "ended_at": now,
+            "next_retry_at": None,
+            "body": _WITHOUT_EHR_PATIENT_ID,
+        }
+
+    def create(self, connection: Connection) -> Connection:
+        token = connection.refresh_token
+        with transaction.atomic():
+            PatientAccessConnection.objects.filter(
+                status=_ACTIVE,
+                patient_id=connection.participant.patient_id,
+                endpoint_id=connection.source.endpoint_id,
+            ).update(**self._ended("replaced by a newer connection", timezone.now()))
+            row = PatientAccessConnection(
+                status=connection.status.value,
+                patient_id=connection.participant.patient_id,
+                endpoint_id=connection.source.endpoint_id,
+                body={
+                    "participant": connection.participant.model_dump(mode="json"),
+                    "source": connection.source.model_dump(mode="json"),
+                },
+                refresh_token_enc=self.crypto.encrypt(token.get_secret_value()) if token else "",
+                created_at=connection.created_at,
+            )
+            row.save(force_insert=True)
+        return self._connection(row)
+
+    def get(self, connection_id: str) -> Connection:
+        try:
+            return self._connection(PatientAccessConnection.objects.get(id=connection_id))
+        except PatientAccessConnection.DoesNotExist:
+            raise KeyError(connection_id) from None
+
+    def renewed(self, connection_id: str, refresh_token: SecretStr | None, now: datetime) -> None:
+        if refresh_token is None:
+            return
+        PatientAccessConnection.objects.filter(id=connection_id, status=_ACTIVE).update(
+            refresh_token_enc=self.crypto.encrypt(refresh_token.get_secret_value()), updated_at=now
+        )
+
+    def end(self, connection_id: str, reason: str, revoke: bool, now: datetime) -> None:
+        active = PatientAccessConnection.objects.filter(id=connection_id, status=_ACTIVE)
+        if revoke:
+            active.exclude(refresh_token_enc="").update(
+                status=_ENDING,
+                revoke=True,
+                ended_reason=reason[:200],
+                ended_at=now,
+                next_retry_at=None,
+                updated_at=now,
+            )
+        # Whatever is still ACTIVE (no revoke asked, or no token to revoke) ends at once.
+        active.update(**self._ended(reason, now), updated_at=now)
+
+    def active_for(self, patient_id: int) -> list[Connection]:
+        rows = PatientAccessConnection.objects.filter(patient_id=patient_id, status=_ACTIVE).exclude(
+            refresh_token_enc=""
+        )
+        return [self._connection(r) for r in rows]
+
+    def schedule_retry(self, connection_id: str, job_id: JobId, at: datetime, max_retries: int) -> int | None:
+        with transaction.atomic():
+            row = (
+                PatientAccessConnection.objects.select_for_update()
+                .filter(id=connection_id, status=_ACTIVE, retries__lt=max_retries)
+                .exclude(refresh_token_enc="")
+                .first()
+            )
+            if row is None:
+                return None
+            retries = row.retries + 1
+            PatientAccessConnection.objects.filter(id=row.id).update(
+                retries=retries, next_retry_at=at, last_job_id=job_id, updated_at=timezone.now()
+            )
+            return retries
+
+    def succeeded(self, connection_id: str, job_id: JobId) -> None:
+        PatientAccessConnection.objects.filter(id=connection_id).update(
+            retries=0, next_retry_at=None, last_job_id=job_id, updated_at=timezone.now()
+        )
+
+    def claim_due(self, now: datetime) -> Connection | None:
+        with transaction.atomic():
+            row = (
+                PatientAccessConnection.objects.select_for_update(skip_locked=True)
+                .filter(status=_ACTIVE, next_retry_at__lte=now)
+                .exclude(refresh_token_enc="")
+                .order_by("next_retry_at")
+                .first()
+            )
+            if row is None:
+                return None
+            PatientAccessConnection.objects.filter(id=row.id).update(next_retry_at=None)
+            row.next_retry_at = None
+        return self._connection(row)
+
+    def ending(self) -> list[Connection]:
+        return [self._connection(r) for r in PatientAccessConnection.objects.filter(status=_ENDING)]
+
+    def revoked(self, connection_id: str, now: datetime) -> None:
+        PatientAccessConnection.objects.filter(id=connection_id, status=_ENDING).update(
+            status=ConnectionStatus.ENDED.value, refresh_token_enc="", body=_WITHOUT_EHR_PATIENT_ID, updated_at=now
+        )

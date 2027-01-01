@@ -12,7 +12,7 @@ from django.db.models.signals import post_delete, post_save, pre_save
 from django.dispatch import receiver
 
 from core.context_processors import SAML2_SINGLE_SOCIAL_APP_CACHE_KEY
-from core.models import JheSetting, PatientAccessJob, Practitioner
+from core.models import JheSetting, Patient, PatientAccessJob, Practitioner, StudyPatient, StudyPatientScopeConsent
 from core.services.jhe_settings import setting_cache_key
 
 User = get_user_model()
@@ -71,3 +71,22 @@ def delete_patient_access_working_dir(
     except NotConfigured:
         return
     transaction.on_commit(partial(spool.delete, instance.working_dir or instance.id))
+
+
+# A patient's EHR connections (refresh tokens kept for repeat pulls) end when their consent does.
+@receiver(post_save, sender=StudyPatientScopeConsent)
+@receiver(post_delete, sender=StudyPatientScopeConsent)
+def end_connections_on_consent_change(
+    sender: type[StudyPatientScopeConsent], instance: StudyPatientScopeConsent, **kwargs: Any
+) -> None:
+    from core.patient_access.withdrawal import after_commit
+
+    after_commit(study_patient_id=instance.study_patient_id)
+
+
+@receiver(post_delete, sender=StudyPatient)
+@receiver(post_delete, sender=Patient)
+def end_connections_on_membership_change(sender: type, instance: StudyPatient | Patient, **kwargs: Any) -> None:
+    from core.patient_access.withdrawal import after_commit
+
+    after_commit(instance.patient_id if isinstance(instance, StudyPatient) else instance.id)

@@ -33,6 +33,7 @@ import requests
 from pydantic import SecretStr, ValidationError
 
 from .client import FhirClient, UrlPolicy
+from .connections import Connections
 from .documents.run import fetch_documents
 from .interfaces import (
     KEEPS_DOCUMENTS,
@@ -105,6 +106,7 @@ class Deps:
     url_policy: UrlPolicy  # the host's choice, resolver included; the engine has no default
     clock: Callable[[], datetime] = utcnow
     http: requests.Session | None = None  # None: one per fetch, with the profile's retries
+    connections: Connections | None = None  # None: tokens are not renewed and failed pulls not repeated
 
 
 def run_job(lease: Lease, deps: Deps) -> RunOutcome:
@@ -157,6 +159,8 @@ def _run_phases(
 ) -> None:
     if job.runs > 1 and not _spool_intact(job, handle, deps, lease, log):
         return
+    if job.retry_of is not None and job.status is JobStatus.QUEUED and not _still_consented(job, deps, lease, log):
+        return
     if job.status in (JobStatus.QUEUED, JobStatus.FETCHING):
         _fetch(job, handle, settings, deps, lease)
     lease.check()
@@ -184,7 +188,7 @@ def _spool_intact(job: Job, handle: SpoolHandle, deps: Deps, lease: Lease, log: 
     lost_blobs = frozenset(r.blob_id for r in job.documents.stored if r.blob_id not in held.blobs)
     if not lost and not lost_blobs:
         return True
-    if job.token_live(deps.clock()):
+    if _token(job, deps, lease) is not None:
         log.warning("working directory lost for %d types and %d documents; refetching", len(lost), len(lost_blobs))
         job.status = JobStatus.FETCHING
         for o in job.outcomes:
@@ -209,10 +213,50 @@ def _spool_intact(job: Job, handle: SpoolHandle, deps: Deps, lease: Lease, log: 
     return False
 
 
+def _still_consented(job: Job, deps: Deps, lease: Lease, log: JobLog) -> bool:
+    """A repeat pull asks the consent check before it touches the EHR, not only before delivery:
+    a participant who withdrew since the failed pull is not fetched at all."""
+    try:
+        job.participant = deps.consent(job)
+    except ConsentWithdrawn as e:
+        _consent_withdrawn(job, deps, lease, log, str(e))
+        return False
+    except LeaseLost:
+        raise
+    except Exception as e:  # noqa: BLE001 - undecided: the check runs again before delivery
+        log_failure(log, "consent check before a repeat pull failed", e)
+    return True
+
+
+def _renew(job: Job, deps: Deps, lease: Lease) -> SecretStr | None:
+    """A new access token from the job's connection, saved on the job. None without one."""
+    if deps.connections is None or job.connection_id is None:
+        return None
+    renewed = deps.connections.renew(job.connection_id)
+    if renewed is None:
+        return None
+    job.credentials.ehr_access_token, job.token_expires_at = renewed.access_token, renewed.expires_at
+    deps.jobs.save(job, lease)
+    job_log(job, Phase.FETCH).info("access token renewed")
+    return renewed.access_token
+
+
+def _token(job: Job, deps: Deps, lease: Lease) -> SecretStr | None:
+    """The job's access token while it lives, else a renewed one, else None."""
+    if job.token_live(deps.clock()):
+        return job.credentials.ehr_access_token
+    return _renew(job, deps, lease)
+
+
+def _renewed_pair(job: Job, deps: Deps, lease: Lease) -> tuple[SecretStr, datetime] | None:
+    token = _renew(job, deps, lease)
+    return (token, job.token_expires_at) if token is not None and job.token_expires_at is not None else None
+
+
 def _fetch(job: Job, handle: SpoolHandle, settings: PatientAccessSettings, deps: Deps, lease: Lease) -> None:
     log = job_log(job, Phase.FETCH)
-    token = job.credentials.ehr_access_token
-    if token is None or not job.token_live(deps.clock()) or job.source.ehr_patient_id is None:
+    token = _token(job, deps, lease) if job.source.ehr_patient_id is not None else None
+    if token is None:
         _fail_terminal(job, deps, lease, AUTHORIZATION_ENDED, FailureKind.RECONNECT, FailureCause.AUTHORIZATION)
         return
     try:
@@ -225,6 +269,7 @@ def _fetch(job: Job, handle: SpoolHandle, settings: PatientAccessSettings, deps:
             f"{job.source.brand_name} is not available for connection any more.",
             FailureKind.CONTACT_STUDY,
             FailureCause.CONFIGURATION,
+            retry=False,
         )
         return
     job.status = JobStatus.FETCHING
@@ -238,6 +283,7 @@ def _fetch(job: Job, handle: SpoolHandle, settings: PatientAccessSettings, deps:
         deps.http,
         lease,
         policy=deps.url_policy,
+        renew=(lambda: _renewed_pair(job, deps, lease)) if deps.connections and job.connection_id else None,
     )
     save = lambda: deps.jobs.save(job, lease)  # noqa: E731 - a closure over the job, passed down
     try:
@@ -409,6 +455,8 @@ def _settle(job: Job, deps: Deps, lease: Lease, log: JobLog) -> None:
         job.status = JobStatus.DONE
         log.info("done: delivered to %s", ", ".join(d.backend.value for d in job.deliveries))
         _finish(job, deps, lease)
+        if deps.connections is not None:
+            deps.connections.after_success(job)
         return
     first = retrying[0]
     wait = RETRY_WAITS[min(max(d.attempts for d in retrying), len(RETRY_WAITS)) - 1]
@@ -419,7 +467,14 @@ def _settle(job: Job, deps: Deps, lease: Lease, log: JobLog) -> None:
     log.warning("retrying %s in %d s", ", ".join(d.backend.value for d in retrying), int(wait.total_seconds()))
 
 
-def _fail_terminal(job: Job, deps: Deps, lease: Lease, reason: str, kind: FailureKind, cause: FailureCause) -> None:
+def _fail_terminal(
+    job: Job, deps: Deps, lease: Lease, reason: str, kind: FailureKind, cause: FailureCause, *, retry: bool = True
+) -> None:
+    """End the job. With a connection, a failure a repeat pull may fix schedules one, and the
+    patient is then told it will be tried again (RETRY_LATER); `retry=False` when it cannot."""
+    lease.check()  # a worker that lost the lease must not schedule a retry for the new owner's job
+    if deps.connections is not None and deps.connections.after_failure(job, kind, retry):
+        reason, kind = f"{reason} (a repeat pull is scheduled)", FailureKind.RETRY_LATER
     job.status, job.failure, job.failure_kind, job.failure_cause = JobStatus.FAILED, reason, kind, cause
     job_log(job, Phase.END).warning("failed (%s, %s)", kind.value, cause.value)
     _finish(job, deps, lease)

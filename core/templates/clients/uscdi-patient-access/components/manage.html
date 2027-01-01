@@ -11,6 +11,10 @@
     <div class="pf-card__body">
       <div class="pf-card__title">{{name}}</div>
       <div class="pf-card__desc">{{detail}}</div>
+      {{#if progress}}<div class="pf-card__desc"><strong>{{progress}}</strong></div>{{/if}}
+      {{#if progressJob}}
+      <a class="pf-link" href="#" onclick="pfNav('status', { job: '{{progressJob}}', source: '{{../sourceId}}' }); return false;">View progress <i class="bi bi-arrow-right" aria-hidden="true"></i></a>
+      {{/if}}
     </div>
     {{#if retry}}<a class="pf-btn pf-btn--ghost" href="#" onclick="pfNav('connect', { source: '{{../sourceId}}' }); return false;">Connect again</a>{{/if}}
   </div>

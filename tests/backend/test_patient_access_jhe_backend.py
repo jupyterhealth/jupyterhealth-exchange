@@ -37,7 +37,8 @@ from patient_access.core.interfaces import ConsentWithdrawn, DeliveryFailed, Job
 from patient_access.core.lease import Lease, LeaseLost
 from patient_access.core.models import Delivery, DeliveryStatus, JobStatus
 from patient_access.core.pipeline import MAX_DELIVERY_ATTEMPTS, run_job
-from patient_access.core.vocab import BackendName, FailureCause, TypeChoice
+from patient_access.core.profiles import USCDI_PROFILE
+from patient_access.core.vocab import BackendName, FailureCause, ScopeVersion, TypeChoice
 from patient_access.testing.memory import MemoryBackend, MemorySpoolHandle
 from patient_access.tests.helpers import ISS, Clock, job, participant
 
@@ -86,10 +87,20 @@ def consented(patient, device, organization):
     return study
 
 
+def example_vendor() -> EhrBrand:
+    """The test job's vendor row and a brand under it: the directory refuses a pull whose brand it
+    cannot find (deleted on the admin page), so a pull that runs through the wiring names this one."""
+    vendor = EhrVendor.objects.create(name="Example Vendor", ehr_client_id="cid")
+    return EhrBrand.objects.create(name="Example Health", vendor=vendor, fhir_base_url=ISS)
+
+
 def pull(patient, device, fhir_source, **overrides):
+    brand = EhrBrand.objects.filter(vendor__name="Example Vendor").first()
+    source = job().source
     values = {
         "participant": participant(patient_id=patient.id, data_source_id=device.id, fhir_source_id=fhir_source.id),
         "deliveries": [Delivery(backend=BackendName.JHE)],
+        "source": source.model_copy(update={"endpoint_id": str(brand.id)}) if brand else source,
     } | overrides
     return job(**values)
 
@@ -278,6 +289,41 @@ def test_the_hospitals_patient_id_is_attached_once_and_never_to_two_patients(pat
         attach_patient_identifier(other, ISS, "p1")
 
 
+def test_the_directory_takes_the_scope_version_and_query_overrides_from_the_vendor_row(db):
+    """Whatever the row is called: no vendor is matched by name any more."""
+    EhrVendor.objects.create(
+        name="Some Other EHR",
+        ehr_client_id="cid",
+        extra_scopes="patient/Binary.read",
+        scope_version="v2",
+        query_overrides=[{"row": "documents", "query": "DocumentReference"}],
+    )
+    settings = directory.source_settings("Some Other EHR")
+    assert settings.registration.scope_version is ScopeVersion.V2
+    assert "patient/Binary.rs" in settings.scopes(["patient/Observation.read"])  # extra scopes respelled too
+    assert next(q.query for q in settings.fetch.queries if q.id == "documents") == "DocumentReference"
+
+
+def test_a_smart_sandbox_row_without_overrides_gets_the_standard_table(db):
+    """The name no longer picks a table: the override is on the row (migration 0059, or its defaults)."""
+    EhrVendor.objects.create(name=EhrVendor.SMART_SANDBOX, ehr_client_id="cid")
+    assert directory.source_settings(EhrVendor.SMART_SANDBOX).fetch == USCDI_PROFILE
+
+
+def test_a_stored_setting_that_no_longer_passes_never_stops_the_vendor(db, caplog):
+    """Written past the API's check (or by an older release): the row's own search and v1, logged."""
+    EhrVendor.objects.create(
+        name="Some EHR",
+        ehr_client_id="cid",
+        scope_version="v9",
+        query_overrides=[{"row": "documents", "query": "Observation"}, {"row": "retired-row", "query": "Goal"}, "junk"],
+    )
+    with caplog.at_level("WARNING"):
+        settings = directory.source_settings("Some EHR")
+    assert settings.fetch == USCDI_PROFILE and settings.registration.scope_version is ScopeVersion.V1
+    assert "unknown scope version" in caplog.text and "'documents'" in caplog.text
+
+
 def test_the_directory_reads_the_vendor_row(db):
     vendor = EhrVendor.objects.create(
         name="Epic Sandbox", ehr_client_id="cid", skip_type_checklist=True, extra_scopes="profile"
@@ -290,7 +336,7 @@ def test_the_directory_reads_the_vendor_row(db):
     assert selection.name == "Mercy St. Louis" and selection.endpoint.iss == ISS and selection.brand.npi == "1234567890"
     assert selection.endpoint.vendor == "Epic Sandbox"
     settings = directory.source_settings("Epic Sandbox")
-    assert settings.registration.client_id == "cid" and settings.fetch.name == "epic"
+    assert settings.registration.client_id == "cid" and settings.fetch == USCDI_PROFILE
     assert settings.registration.base_scopes == ("openid", "fhirUser", "launch/patient", "profile")
     assert settings.type_choice is TypeChoice.EHR
     with pytest.raises(KeyError):
@@ -305,7 +351,7 @@ def test_the_directory_reads_the_vendor_row(db):
 
 def test_a_pull_runs_through_the_wiring_into_jhes_store(patient, device, fhir_source, consented, tmp_path):
     cache.clear()
-    EhrVendor.objects.create(name="Example Vendor", ehr_client_id="cid")  # the test job's vendor
+    example_vendor()
     with override_settings(
         PATIENT_ACCESS_ENABLED=True, PATIENT_ACCESS_ENCRYPTION_KEYS=[TEST_KEY], PATIENT_ACCESS_WORKING_DIR=str(tmp_path)
     ):
@@ -356,7 +402,7 @@ def ehr():
 @pytest.fixture
 def module(tmp_path):
     cache.clear()
-    EhrVendor.objects.create(name="Example Vendor", ehr_client_id="cid")  # the test job's vendor
+    example_vendor()
     with override_settings(
         PATIENT_ACCESS_ENABLED=True, PATIENT_ACCESS_ENCRYPTION_KEYS=[TEST_KEY], PATIENT_ACCESS_WORKING_DIR=str(tmp_path)
     ):

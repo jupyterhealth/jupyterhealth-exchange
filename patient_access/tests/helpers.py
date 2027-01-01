@@ -22,7 +22,7 @@ from patient_access.core.models import (
 from patient_access.core.puller import plan_outcomes
 from patient_access.core.settings import PatientAccessSettings, S3Settings
 from patient_access.core.source_settings import SourceSettings
-from patient_access.core.vendors import VENDORS, VendorKey
+from patient_access.core.vendors import vendor_settings
 from patient_access.core.vocab import BackendName, ScopeVersion
 
 ISS = "https://ehr.example.org/fhir/r4"
@@ -49,8 +49,13 @@ SELECTION = Selection(
 )
 
 
-def source_settings(client_id: str = "client-1") -> SourceSettings:
-    return VENDORS[VendorKey.SMART_REFERENCE].settings(vendor_name="Example Vendor", client_id=client_id)
+def source_settings(client_id: str = "client-1", page_size: int | None = None) -> SourceSettings:
+    # The SMART sandbox's settings: its DocumentReferences carry no category. Unpaged unless a test
+    # asks, so the fake servers match the queries as the rows write them.
+    s = vendor_settings(
+        vendor_name="Example Vendor", client_id=client_id, query_overrides={"documents": "DocumentReference"}
+    )
+    return s.model_copy(update={"fetch": s.fetch.model_copy(update={"page_size": page_size})})
 
 
 def participant(**fields: object) -> Participant:

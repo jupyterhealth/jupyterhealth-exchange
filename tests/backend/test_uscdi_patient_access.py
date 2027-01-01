@@ -113,7 +113,7 @@ def client_rows(db):
 @pytest.fixture
 def world(db, organization, patient):
     """The client (migration 0055 made it), its data source, a study the patient consented to,
-    and one EHR facility on a vendor the registry knows."""
+    and one EHR facility on a vendor row set up as the SMART sandbox's defaults set it up."""
     app = get_application_model().objects.get(name=CLIENT_NAME)
     app.redirect_uris = "http://testserver/auth/callback"
     app.save()
@@ -124,7 +124,10 @@ def world(db, organization, patient):
     StudyDataSource.objects.create(study=study, data_source=ds)
     add_patient_to_study(patient, study)
     vendor = EhrVendor.objects.create(
-        name="SMART Sandbox", ehr_client_id="client-1", supported_scopes="patient/Patient.read patient/Observation.read"
+        name="SMART Sandbox",
+        ehr_client_id="client-1",
+        supported_scopes="patient/Patient.read patient/Observation.read",
+        query_overrides=[{"row": "documents", "query": "DocumentReference"}],
     )
     brand = EhrBrand.objects.create(name="Example Health", vendor=vendor, fhir_base_url=ISS)
     location = EhrBrandLocation.objects.create(brand=brand, name="Example Clinic", address_text="1 Main St")
