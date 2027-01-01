@@ -153,6 +153,9 @@ class AuthAttempt(Value):
     scope_version: ScopeVersion
     pkce_advertised: bool = True
     type_choice: TypeChoice = TypeChoice.HOST
+    # How the launch chose to authenticate at the token endpoint; the exchange does the same.
+    auth_method: AuthMethodName = AuthMethodName.PUBLIC
+    key_id: str | None = None  # private_key_jwt: the kid of the key that signs
 
 
 class TokenResponse(Value):
@@ -160,6 +163,16 @@ class TokenResponse(Value):
     expires_at: datetime
     scopes_granted: tuple[str, ...]
     patient: str
+    refresh_token: SecretStr | None = None  # when the EHR issued one (offline access)
+
+
+class RenewedToken(Value):
+    """A refresh grant's answer. `refresh_token` is set when the EHR rotated it (Epic may; Oracle
+    Health does not), and the old one is then spent."""
+
+    access_token: SecretStr
+    expires_at: datetime
+    refresh_token: SecretStr | None = None
 
 
 # --- the job ---------------------------------------------------------------------------------
@@ -218,6 +231,7 @@ class Source(Value):
     scopes_granted: tuple[str, ...]
     scopes_declined: tuple[str, ...] = ()
     auth_method: AuthMethodName = AuthMethodName.PUBLIC
+    key_id: str | None = None  # private_key_jwt: the kid the launch signed with
     pkce_advertised: bool = True  # whether discovery listed S256 (we send PKCE regardless)
     type_choice: TypeChoice = TypeChoice.HOST  # who chose the record types: our checklist or the EHR
 
@@ -238,6 +252,8 @@ class Source(Value):
             scopes_requested=attempt.scopes,
             scopes_granted=token.scopes_granted,
             scopes_declined=attempt.scopes_declined,
+            auth_method=attempt.auth_method,
+            key_id=attempt.key_id,
             pkce_advertised=attempt.pkce_advertised,
             type_choice=attempt.type_choice,
         )
@@ -505,6 +521,8 @@ class Job(Record):
     # The backends enabled when the job was created, in delivery order, each with its progress.
     deliveries: list[Delivery] = Field(default_factory=list)
     spool_ref: str | None = None
+    connection_id: str | None = None  # the stored authorization that can renew the token, if any
+    retry_of: JobId | None = None  # a repeat pull, started by the sweep after this job failed
     failure: str | None = None  # what went wrong, for the operator (JHE words it for patients)
     failure_kind: FailureKind | None = None
     failure_cause: FailureCause | None = None
@@ -540,6 +558,44 @@ class Job(Record):
         self.token_expires_at = None
         self.source = self.source.model_copy(update={"ehr_patient_id": None})
         self.documents.erase()
+
+
+# --- connections -------------------------------------------------------------------------------
+
+
+class ConnectionStatus(StrEnum):
+    ACTIVE = "active"  # holds a refresh token that may still work
+    ENDING = "ending"  # ended; the token is kept only until the sweep has revoked it at the EHR
+    ENDED = "ended"  # no token any more
+
+
+class Connection(Record):
+    """An authorization that outlives one access token: the refresh token the EHR issued at the
+    callback, kept (encrypted, excluded from dumps) so a pull can renew its access token, and a
+    pull that failed can be run again without the patient. Never scheduled otherwise: a repeat
+    pull happens only after a failed one. Kept until the EHR refuses the token, the participant
+    withdraws, or a newer connection to the same endpoint replaces it.
+
+    `source` is the pull's, the hospital's patient id included: a repeat pull needs it after the
+    failed pull has erased its own copy. It goes when the connection ends."""
+
+    id: str
+    participant: Participant
+    source: Source
+    status: ConnectionStatus = ConnectionStatus.ACTIVE
+    refresh_token: SecretStr | None = Field(default=None, exclude=True)
+    revoke: bool = False  # ENDING: whether the token is to be revoked at the EHR, or only dropped
+    ended_reason: str | None = None
+    retries: int = 0  # repeat pulls started since the last one that succeeded
+    next_retry_at: datetime | None = None  # a repeat pull is due then
+    last_job_id: JobId | None = None
+    created_at: datetime
+    updated_at: datetime | None = None
+    ended_at: datetime | None = None
+
+    @property
+    def usable(self) -> bool:
+        return self.status is ConnectionStatus.ACTIVE and self.refresh_token is not None
 
 
 class RunOutcome(Value):

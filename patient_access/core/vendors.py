@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from enum import StrEnum
 from types import MappingProxyType
 
+from .credentials import PUBLIC, AuthMethod
 from .models import Value
 from .profiles import EPIC_PROFILE, SMART_REFERENCE_PROFILE, USCDI_PROFILE
 from .source_settings import BASE_SCOPES, ClientRegistration, FetchProfile, SourceSettings
@@ -37,13 +38,16 @@ class Vendor(Value):
         client_id: str,
         extra_scopes: tuple[str, ...] = (),
         type_choice: TypeChoice = TypeChoice.HOST,
+        methods: tuple[AuthMethod, ...] = (PUBLIC,),
     ) -> SourceSettings:
         """This vendor's settings for one registration (JHE's vendor row name, its client id, and
-        what the row says the vendor's sign-in needs)."""
+        what the row says the vendor's sign-in needs: scopes, the type choice, and how the token
+        request authenticates)."""
         return SourceSettings(
             registration=ClientRegistration(
                 vendor=vendor_name,
                 client_id=client_id,
+                methods=methods,
                 base_scopes=tuple(dict.fromkeys((*BASE_SCOPES, *extra_scopes))),
                 scope_version=self.scope_version,
             ),

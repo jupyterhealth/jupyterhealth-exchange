@@ -23,6 +23,8 @@ from django.core.exceptions import ImproperlyConfigured
 from django.db import connection, transaction
 
 from patient_access.core.client import UrlPolicy, resolve_host
+from patient_access.core.connections import Connections
+from patient_access.core.credentials import Keyring, NoSecrets
 from patient_access.core.http import session as http_session
 from patient_access.core.interfaces import JobDispatcher, StorageBackend
 from patient_access.core.models import JobId, Source
@@ -40,7 +42,8 @@ from .backends.jhe import JheBackend
 from .consent import require_consent
 from .crypto import ConfigError, Crypto
 from .settings import read_patient_access_settings, read_s3_settings
-from .stores import OrmAuthAttemptStore, OrmJobStore
+from .signing_keys import EhrClientSigningKeys
+from .stores import OrmAuthAttemptStore, OrmConnectionStore, OrmJobStore
 
 # The HTTP libraries log what they send at DEBUG. urllib3: each request line, query string
 # included, and a search URL carries the hospital's patient id. The AWS SDK (botocore, boto3 and
@@ -98,7 +101,7 @@ def backend_for(
 
 
 def source_settings(source: Source) -> SourceSettings:
-    return directory.source_settings(source.vendor)
+    return directory.source_settings(source.vendor, source.endpoint_id)
 
 
 @dataclass(frozen=True)
@@ -109,6 +112,10 @@ class Module:
     crypto: Crypto
     attempts: OrmAuthAttemptStore
     jobs: OrmJobStore
+    # How JHE authenticates at a token endpoint: the EhrClientKey rows (read on every use), no
+    # client secrets. And the refresh tokens a confidential client's sign-in returns.
+    keyring: Keyring
+    connections: Connections
     spool: LocalDiskSpool
     deps: Deps
     runner: JobRunner
@@ -138,6 +145,17 @@ def build_module(clock: Callable[[], datetime] = utcnow) -> Module:
     jobs = OrmJobStore(crypto)
     spool = LocalDiskSpool(settings.PATIENT_ACCESS_WORKING_DIR)
     allow_http = bool(settings.PATIENT_ACCESS_ALLOW_HTTP)
+    keyring = Keyring(EhrClientSigningKeys(), NoSecrets())
+    connections = Connections(
+        store=OrmConnectionStore(crypto),
+        source_settings=source_settings,
+        keyring=keyring,
+        # Renewals and revocations are this process's own requests to the token endpoint, not a
+        # patient's sign-in: one session, with the engine's retries, is shared.
+        http=http_session(),
+        clock=clock,
+        allow_http=allow_http,
+    )
     deps = Deps(
         jobs=jobs,
         spool=spool,
@@ -147,6 +165,7 @@ def build_module(clock: Callable[[], datetime] = utcnow) -> Module:
         consent=require_consent,
         clock=clock,
         url_policy=UrlPolicy(allow_http=allow_http, resolver=resolve_host),
+        connections=connections,
     )
     runner = JobRunner(jobs, spool, lambda lease: run_job(lease, deps), on_thread_exit=close_db_connection, clock=clock)
     cleaner = SpoolCleaner(jobs, spool, on_thread_exit=close_db_connection)
@@ -164,6 +183,8 @@ def build_module(clock: Callable[[], datetime] = utcnow) -> Module:
         crypto=crypto,
         attempts=OrmAuthAttemptStore(crypto),
         jobs=jobs,
+        keyring=keyring,
+        connections=connections,
         spool=spool,
         deps=deps,
         runner=runner,

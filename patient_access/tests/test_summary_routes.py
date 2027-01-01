@@ -241,7 +241,7 @@ def test_a_row_with_alternatives_must_say_what_it_keeps():
         )
 
 
-def test_documents_are_not_retried_after_a_read_timeout():
+def test_documents_are_retried_fewer_times_after_a_read_timeout():
     client = FhirClient(ISS, SecretStr("tok"), source_settings().fetch, None, Clock(), policy=UrlPolicy())
-    assert client.document_http.get_adapter(ISS).max_retries.read == 0
+    assert client.document_http.get_adapter(ISS).max_retries.read == 2
     assert client.http.get_adapter(ISS).max_retries.read is None

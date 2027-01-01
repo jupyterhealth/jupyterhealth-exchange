@@ -10,10 +10,13 @@ from enum import StrEnum
 
 
 class AuthMethodName(StrEnum):
-    """How this client authenticates at the token endpoint. Recorded on every pull. Public
-    clients only for now: confidential clients are their own piece of work."""
+    """How this client authenticates at the token endpoint. Recorded on every pull, and on its
+    connection, so a refresh authenticates the way the launch did."""
 
     PUBLIC = "public"
+    CLIENT_SECRET_BASIC = "client_secret_basic"
+    CLIENT_SECRET_POST = "client_secret_post"
+    PRIVATE_KEY_JWT = "private_key_jwt"
 
 
 class ScopeVersion(StrEnum):

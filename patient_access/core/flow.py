@@ -27,17 +27,22 @@ import secrets
 from collections.abc import Callable
 from datetime import datetime
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
 import requests
 from pydantic import SecretStr
 
+from .credentials import PUBLIC_ONLY, Keyring
 from .interfaces import AuthAttemptStore, JobDispatcher, JobStore
 from .log import log
 from .models import AuthAttempt, Credentials, Delivery, Job, Participant, Selection, Source, TokenResponse, Value
 from .puller import plan_outcomes
-from .smart import ATTEMPT_TTL, SmartError, authorize_url, discover, exchange, pkce_pair
+from .smart import ATTEMPT_TTL, SmartError, authorize_url, choose_method, discover, exchange, pkce_pair
 from .source_settings import SourceSettings
 from .vocab import BackendName
+
+if TYPE_CHECKING:
+    from .connections import Connections
 
 
 class FlowErrorKind(StrEnum):
@@ -79,9 +84,11 @@ def start_upstream_auth(
     http: requests.Session,
     clock: Callable[[], datetime],
     allow_http: bool = False,
+    keyring: Keyring = PUBLIC_ONLY,
 ) -> UpstreamAuth:
-    """Discover, record the attempt, return the authorize URL to send the browser to and the
-    attempt's state. `allow_http`: accept an http authorize endpoint (development only)."""
+    """Discover, choose how this client authenticates, record the attempt, return the authorize
+    URL to send the browser to and the attempt's state. `allow_http`: accept an http authorize
+    endpoint (development only)."""
     endpoint = selection.endpoint
     try:
         config = discover(endpoint.iss, http, settings.fetch.timeout_seconds, allow_http)
@@ -90,6 +97,12 @@ def start_upstream_auth(
         # hospital that is down from one whose base URL is wrong. Never the URL's query or body.
         log.warning("launch refused: endpoint %s (%s) discovery failed, %s", endpoint.id, endpoint.vendor, e.detail)
         raise FlowError(FlowErrorKind.SIGN_IN_UNAVAILABLE, str(e)) from e
+    try:
+        method = choose_method(settings.registration, keyring, config)
+    except SmartError as e:
+        log.warning("launch refused: endpoint %s (%s), %s", endpoint.id, endpoint.vendor, e.detail)
+        kind = FlowErrorKind.NOT_CONFIGURED if e.cause == "credentials" else FlowErrorKind.SIGN_IN_UNAVAILABLE
+        raise FlowError(kind, str(e)) from e
     verifier, challenge = pkce_pair()
     now = clock()
     attempt = AuthAttempt(
@@ -108,15 +121,18 @@ def start_upstream_auth(
         scope_version=settings.registration.scope_version,
         pkce_advertised=config.pkce_s256,
         type_choice=settings.type_choice,
+        auth_method=method.method,
+        key_id=method.kid,
     )
     attempts.create(attempt)
     # The URL itself is never logged (its query carries the state and the PKCE challenge); what
     # it asks for is: the endpoint and the exact scope string sent.
     log.info(
-        "launch %s via %s (scopes %s): scope=%r declined=%r",
+        "launch %s via %s (scopes %s, %s): scope=%r declined=%r",
         endpoint.vendor,
         config.authorization_endpoint,
         settings.registration.scope_version,
+        method.method,
         " ".join(attempt.scopes),
         " ".join(attempt.scopes_declined),
     )
@@ -143,9 +159,10 @@ def exchange_code(
     settings: SourceSettings,
     http: requests.Session,
     clock: Callable[[], datetime],
+    keyring: Keyring = PUBLIC_ONLY,
 ) -> TokenResponse:
-    """The EHR's answer turned into a token. `error` is the callback's `error` parameter; its
-    description is not shown, since the EHR wrote it."""
+    """The EHR's answer turned into a token, authenticated the way the launch chose. `error` is
+    the callback's `error` parameter; its description is not shown, since the EHR wrote it."""
     if error:
         raise FlowError(
             FlowErrorKind.DECLINED,
@@ -154,7 +171,7 @@ def exchange_code(
     if not code:
         raise FlowError(FlowErrorKind.NO_CODE, "Your healthcare organization did not complete the sign-in.")
     try:
-        return exchange(attempt, code, settings.registration, http, clock, settings.fetch.timeout_seconds)
+        return exchange(attempt, code, settings.registration, keyring, http, clock, settings.fetch.timeout_seconds)
     except SmartError as e:
         endpoint = attempt.selection.endpoint
         log.warning("token exchange failed: endpoint %s (%s), %s", endpoint.id, endpoint.vendor, e.detail)
@@ -171,12 +188,15 @@ def create_job(
     jobs: JobStore,
     dispatcher: JobDispatcher,
     clock: Callable[[], datetime],
+    connections: Connections | None = None,
 ) -> Job:
     """The job row, with the EHR token encrypted at rest by the store, and its dispatch.
     `backends`: the storage backends enabled now, in delivery order; the job records them, so a
-    switch flipped while it runs does not change what this pull delivers to."""
+    switch flipped while it runs does not change what this pull delivers to. With `connections`,
+    a refresh token the EHR issued is kept as the job's connection."""
     if not backends:
         raise ValueError("a job needs at least one storage backend")
+    connection_id = connections.open(attempt, token, participant) if connections is not None else None
     job = jobs.create(
         Job(
             id="",
@@ -186,6 +206,7 @@ def create_job(
             token_expires_at=token.expires_at,
             outcomes=plan_outcomes(settings, attempt.scopes, token.scopes_granted),
             deliveries=[Delivery(backend=b) for b in backends],
+            connection_id=connection_id,
             created_at=clock(),
         )
     )

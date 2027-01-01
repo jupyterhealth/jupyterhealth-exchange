@@ -1,4 +1,4 @@
-"""The server-side EHR pull's two tables: a pending hospital sign-in, and a pull.
+"""The server-side EHR pull's tables: a pending hospital sign-in, a pull, and a connection.
 
 Each row keeps the engine's model as JSON (`body`, the one source of truth for its shape;
 ``patient_access.core.models``) beside the columns that are queried, joined or secret: the
@@ -12,7 +12,7 @@ import uuid
 
 from django.db import models
 
-from patient_access.core.models import JobStatus
+from patient_access.core.models import ConnectionStatus, JobStatus
 from patient_access.core.vocab import FailureCause
 
 
@@ -79,3 +79,34 @@ class PatientAccessJob(models.Model):
 
     def __str__(self) -> str:
         return f"pull {self.id} ({self.status})"
+
+
+class PatientAccessConnection(models.Model):
+    """A refresh token kept between pulls, and what it is for (`patient_access/core/connections.py`).
+
+    The patient is a plain column, not a foreign key: when the patient is deleted the row stays,
+    ENDING, until the sweep has revoked the token at the EHR (or given up, after a day); it then
+    holds no token and nothing that names the patient at the hospital."""
+
+    id = models.CharField(primary_key=True, max_length=32, default=new_job_id)
+    status = models.CharField(max_length=10, db_index=True, choices=[(s.value, s.value) for s in ConnectionStatus])
+    patient_id = models.BigIntegerField()
+    endpoint_id = models.CharField(max_length=200)  # the brand
+    body = models.JSONField()  # the participant and the source; the hospital's patient id goes once ENDED
+    refresh_token_enc = models.TextField(blank=True, default="")  # encrypted; empty once ended
+    revoke = models.BooleanField(default=False)  # ENDING: revoke the token at the EHR, not only drop it
+    ended_reason = models.CharField(max_length=200, blank=True, default="")
+    retries = models.PositiveSmallIntegerField(default=0)  # repeat pulls since the last success
+    next_retry_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    last_job_id = models.CharField(max_length=32, null=True, blank=True)
+    created_at = models.DateTimeField()
+    updated_at = models.DateTimeField(auto_now=True)
+    ended_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        verbose_name = "patient access connection"
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["patient_id", "endpoint_id"], name="core_pa_conn_patient_endpoint")]
+
+    def __str__(self) -> str:
+        return f"connection {self.id} ({self.status})"

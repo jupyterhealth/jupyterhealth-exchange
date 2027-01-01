@@ -20,6 +20,7 @@ from core.models import (
     Organization,
     Patient,
     PatientAccessAuthAttempt,
+    PatientAccessConnection,
     PatientAccessJob,
     PatientIdentifier,
     PatientInvitation,
@@ -476,3 +477,37 @@ class PatientAccessAuthAttemptAdmin(_PatientAccessReadOnly):
     search_fields = ("patient__id",)
     fields = ("patient", "created_at", "expires_at", "used_at")
     readonly_fields = ("created_at",)
+
+
+@admin.register(PatientAccessConnection)
+class PatientAccessConnectionAdmin(_PatientAccessReadOnly):
+    """A kept refresh token's record. Not deletable here: deleting the row would drop the token
+    without revoking it at the hospital; a connection ends through consent, the patient's
+    deletion, or the hospital refusing the token, and the sweep revokes it."""
+
+    list_display = ("id", "status", "patient_id", "brand", "retries", "next_retry_at", "created_at", "ended_at")
+    list_filter = ("status",)
+    search_fields = ("id", "patient_id")
+    # The page's fields, named one by one: `body` and `refresh_token_enc` are never among them.
+    fields = (
+        "id",
+        "status",
+        "patient_id",
+        "brand",
+        "retries",
+        "next_retry_at",
+        "last_job_id",
+        "ended_reason",
+        "created_at",
+        "updated_at",
+        "ended_at",
+    )
+    readonly_fields = ("brand", "updated_at")
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    @admin.display(description="health system")
+    def brand(self, obj):
+        source = obj.body.get("source") if isinstance(obj.body, dict) else None
+        return source.get("brand_name", "") if isinstance(source, dict) else ""
