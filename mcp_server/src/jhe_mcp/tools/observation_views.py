@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 from jhe_mcp.fhir.capabilities import preflight_observation_dates
@@ -33,6 +34,17 @@ def _first_effective_at(entries: list[dict]) -> str | None:
     return None
 
 
+def _parse_instant(at: str | None) -> datetime | None:
+    """Parse a timestamp for comparison; no zone is read as UTC, unparseable gives None."""
+    if not at:
+        return None
+    try:
+        instant = datetime.fromisoformat(at)
+    except ValueError:
+        return None
+    return instant if instant.tzinfo else instant.replace(tzinfo=UTC)
+
+
 async def summarize_patient_observations(
     *,
     patient_id: str,
@@ -52,16 +64,16 @@ async def summarize_patient_observations(
     async with JheClient(base_url) as client:
         observations, truncated = await collect_observations(client, params)
     types: dict[str, dict[str, Any]] = {}
+    times: dict[str, list[tuple[datetime, str]]] = {}
     for obs in observations:
         key = obs.code_display or obs.code or "unknown"
         bucket = types.setdefault(key, {"count": 0, "earliest": None, "latest": None})
         bucket["count"] += 1
-        at = obs.effective_at
-        if at:
-            if bucket["earliest"] is None or at < bucket["earliest"]:
-                bucket["earliest"] = at
-            if bucket["latest"] is None or at > bucket["latest"]:
-                bucket["latest"] = at
+        if instant := _parse_instant(obs.effective_at):
+            times.setdefault(key, []).append((instant, obs.effective_at))
+    for key, dated in times.items():
+        types[key]["earliest"] = min(dated)[1]
+        types[key]["latest"] = max(dated)[1]
     return {"truncated": truncated, "types": types}
 
 
