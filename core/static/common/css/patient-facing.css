@@ -108,6 +108,8 @@
 
 
 .pf-check-circle { width: 56px; height: 56px; display: flex; align-items: center; justify-content: center; margin-bottom: 20px; border-radius: 50%; background: var(--pf-badge-on-bg); color: var(--pf-success); font-size: 26px; } /* success circle — block-level so it starts its own line below the back button; soft green ring around the check */
+.pf-link { display: inline-block; margin-top: 6px; color: var(--pf-accent); font-weight: 600; font-size: 14px; text-decoration: none; } /* text link — accent-colored inline action, e.g. "View progress" on a hospital card */
+.pf-link:hover, .pf-link:focus { color: var(--pf-accent); text-decoration: underline; } /* text link hover — underline, color unchanged */
 .pf-btn--danger { background: var(--pf-danger); color: var(--pf-accent-ink); } /* danger button — red fill for the destructive "Stop sharing" action */
 .pf-btn--ghost { background: transparent; border: 1px solid var(--pf-line); color: var(--pf-ink); } /* ghost button — outline style for a secondary action */
 

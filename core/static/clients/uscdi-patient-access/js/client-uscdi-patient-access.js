@@ -243,6 +243,20 @@ function upaJobText(job) {
 // after one of two deliveries is never worded as nothing sent. `retry`: Connect again is offered.
 // The server's own failure text is for the operator and is never shown.
 const UPA_FAILURE_COPY = {
+  // Only a pull on a kept connection ends this way: a repeat pull is scheduled.
+  retry_later: {
+    none: {
+      title: "Sending is taking longer",
+      message: "Your healthcare organization could not send everything this time. It will be tried again automatically; you can close this page.",
+      retry: false,
+    },
+    some: {
+      title: "Sending is taking longer",
+      message:
+        "Some of your records were sent to your study. The rest will be tried again automatically; you can close this page.",
+      retry: false,
+    },
+  },
   reconnect: {
     none: {
       title: "Please connect again",
@@ -440,17 +454,23 @@ async function upaDone(params) {
 }
 
 // What the manage screen says of a hospital, from its latest pull whatever its status: `detail`
-// is the line, `receipt` what a finished pull sent, `retry` whether Connect again is offered.
-// The jobs endpoint lists the patient's newest pulls only, so a hospital may have none in the
-// list; it is then just Connected, with no claim about what was sent.
+// is the line, `receipt` what a finished pull sent, `retry` whether Connect again is offered,
+// and for a pull still running `progress` (how far it has got) and `progressJob` (the status
+// screen's job, so a patient who came back through the invitation link can follow it). The
+// jobs endpoint lists the patient's newest pulls only, so a hospital may have none in the list;
+// it is then just Connected, with no claim about what was sent.
 function upaHospitalStatus(latest) {
-  if (!latest) return { detail: "Connected", receipt: null, retry: false };
+  const none = { receipt: null, retry: false, progress: null, progressJob: null };
+  if (!latest) return { ...none, detail: "Connected" };
   if (latest.status === "done") {
     const when = latest.finishedAt ? ` on ${new Date(latest.finishedAt).toLocaleDateString()}` : "";
-    return { detail: `${upaRecords(latest)} records sent${when}`, receipt: upaReceipt(latest), retry: false };
+    return { ...none, detail: `${upaRecords(latest)} records sent${when}`, receipt: upaReceipt(latest) };
   }
-  if (latest.terminal) return { detail: "The last attempt didn't finish", receipt: null, retry: true };
-  return { detail: "Sending now", receipt: null, retry: false };
+  if (latest.terminal && latest.failureKind === "retry_later") {
+    return { ...none, detail: "The last attempt didn't finish; it will be tried again automatically" };
+  }
+  if (latest.terminal) return { ...none, detail: "The last attempt didn't finish", retry: true };
+  return { ...none, detail: "Sending now", progress: upaProgressCopy(latest), progressJob: latest.id };
 }
 
 // The patient's connected hospitals for a data source: each FhirSource with the status of its
@@ -659,7 +679,11 @@ async function upaSendingElsewhere() {
   const lede = document.querySelector("#pf_main .pf-lede");
   if (lede) lede.textContent = "Your records are being sent to your study. You can close this page; it keeps going.";
   const copy = document.querySelector("#pf_main .pf-import-card__copy");
-  if (copy) copy.textContent = "To follow progress, open the link from your invitation email.";
+  if (copy) {
+    copy.textContent =
+      "To follow progress, open the link from your invitation email and choose your study's records; " +
+      "the organization shows how far the transfer has got.";
+  }
 }
 
 // Page entry point. Without a token (and no invitation code to redeem), two screens still show:

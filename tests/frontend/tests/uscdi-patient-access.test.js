@@ -283,7 +283,7 @@ describe("status and done", () => {
   });
 
   test("every kind a pull can end with has copy for nothing sent and for some sent", () => {
-    expect(Object.keys(window.UPA_FAILURE_COPY).sort()).toEqual(["consent_withdrawn", "contact_study", "reconnect"]);
+    expect(Object.keys(window.UPA_FAILURE_COPY).sort()).toEqual(["consent_withdrawn", "contact_study", "reconnect", "retry_later"]);
     for (const kind of Object.keys(window.UPA_FAILURE_COPY)) {
       const none = window.upaFailureCopy({ failureKind: kind, delivered: "none" });
       const some = window.upaFailureCopy({ failureKind: kind, delivered: "some" });
@@ -601,9 +601,23 @@ describe("hub and manage", () => {
     expect(rows[0].receipt.total).toBe(5);
     // The latest pull failed: that is said, not the older one that was sent.
     expect(rows[1]).toMatchObject({ detail: "The last attempt didn't finish", receipt: null, retry: true });
-    expect(rows[2]).toMatchObject({ detail: "Sending now", receipt: null, retry: false });
+    expect(rows[2]).toMatchObject({ detail: "Sending now", receipt: null, retry: false, progressJob: RUNNING.id });
+    expect(rows[2].progress).toBe(window.upaProgressCopy(RUNNING));
     // No pull in the list (it holds the newest only): connected, with no claim about what was sent.
     expect(rows[3]).toMatchObject({ detail: "Connected", receipt: null, retry: false });
+  });
+
+  test("a failed pull with a repeat scheduled says it will be tried again, and offers no Connect again", () => {
+    const retrying = { ...FAILED, failureKind: "retry_later", fhirSourceId: 90002 };
+    const rows = window.upaHospitals([CLINIC, HOSPITAL], [retrying, JOB], 5);
+    expect(rows[1]).toMatchObject({ retry: false, progress: null, progressJob: null });
+    expect(rows[1].detail).toMatch(/tried again automatically/);
+  });
+
+  test("a pull that failed with a repeat scheduled is worded as taking longer, with no Connect again", () => {
+    const copy = window.upaFailureCopy({ ...FAILED, failureKind: "retry_later", delivered: "none" });
+    expect(copy.title).toBe("Sending is taking longer");
+    expect(copy.retry).toBe(false);
   });
 
   test("manage lists every connected hospital and offers to connect another", async () => {
