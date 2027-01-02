@@ -1,6 +1,6 @@
 from rest_framework.test import APIClient
 
-from core.models import JheUser, Patient, Practitioner
+from core.models import JheUser, Patient, Practitioner, PractitionerOrganization
 
 from .utils import fetch_paginated
 
@@ -145,6 +145,10 @@ def test_update_practitioner_name(superuser):
     assert practitioner.name_family == "New"
     assert practitioner.name_given == "Person"
 
+    user.refresh_from_db()
+    assert user.last_name == "New"
+    assert user.first_name == "Person"
+
 
 def test_update_practitioner_name_exact_frontend_request(superuser):
     # Reproduce the EXACT jhe-admin request: it appends ?organizationId=undefined
@@ -180,3 +184,64 @@ def test_create_invalid(superuser, organization):
         format="json",
     )
     assert r.status_code == 400
+
+
+
+def test_update_practitioner_name_clears_legacy_none_values(superuser):
+    user, practitioner = _make_practitioner("legacy-none-prac@example.org")
+
+    # Simulate rows created before the name fields were corrected in #897.
+    JheUser.objects.filter(pk=user.pk).update(first_name="NONE", last_name="NONE")
+    Practitioner.objects.filter(pk=practitioner.pk).update(name_given="NONE", name_family="NONE")
+
+    api_client = _superuser_client(superuser)
+    r = api_client.patch(
+        f"/api/v1/practitioners/{practitioner.id}",
+        {"nameFamily": "Updated Family"},
+        format="json",
+    )
+
+    assert r.status_code == 200, r.text
+    practitioner.refresh_from_db()
+    user.refresh_from_db()
+    assert practitioner.name_family == "Updated Family"
+    assert practitioner.name_given is None
+    assert user.last_name == "Updated Family"
+    assert user.first_name == ""
+
+
+def test_organization_users_use_synced_practitioner_names_and_order(api_client, user, organization):
+    # Make the duplicated JheUser values stale, as they are after an admin edits
+    # the Practitioner record without synchronizing the account.
+    user.first_name = "Stale Given"
+    user.last_name = "Stale Family"
+    user.save(update_fields=["first_name", "last_name"])
+
+    practitioner = user.practitioner
+    practitioner.name_given = "Updated Given"
+    practitioner.name_family = "Zulu"
+    practitioner.save()
+
+    other_user = JheUser.objects.create_user(
+        email="alpha-practitioner@example.org",
+        password="testpass123",
+        user_type="practitioner",
+        first_name="Alpha Given",
+        last_name="Alpha",
+    )
+    PractitionerOrganization.objects.create(
+        practitioner=other_user.practitioner,
+        organization=organization,
+        role="member",
+    )
+
+    r = api_client.get(f"/api/v1/organizations/{organization.id}/users")
+    assert r.status_code == 200, r.text
+    members = r.json()
+
+    # The roster uses JheUser.last_name for ordering and JheUser fields for display.
+    assert [member["id"] for member in members] == [other_user.id, user.id]
+    assert members[0]["first_name"] == "Alpha Given"
+    assert members[0]["last_name"] == "Alpha"
+    assert members[1]["first_name"] == "Updated Given"
+    assert members[1]["last_name"] == "Zulu"
