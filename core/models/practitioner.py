@@ -1,5 +1,5 @@
 from django.conf import settings
-from django.db import models
+from django.db import models, transaction
 
 from core.fhir.scope import authorize_practitioner_scope, resolve_fhir_user
 
@@ -17,6 +17,47 @@ class Practitioner(models.Model):
         "Organization", through="PractitionerOrganization", related_name="practitioners"
     )
     settings = models.JSONField(default=dict, blank=True)
+
+    @transaction.atomic
+    def save(self, *args, **kwargs):
+        # Practitioner is the source of truth for practitioner names. Keep the
+        # duplicated JheUser fields in sync so APIs, admin lists and ordering agree.
+        update_fields = kwargs.get("update_fields")
+        if update_fields is not None:
+            update_fields = set(update_fields)
+            kwargs["update_fields"] = update_fields
+
+        name_fields = {"name_given", "name_family"}
+        sync_names = self._state.adding or update_fields is None or bool(name_fields & update_fields)
+
+        if sync_names:
+            # Older accounts may contain the literal "NONE" in both name fields.
+            # Treat it as an empty value, and persist the cleanup when saving a name.
+            for field in ("name_given", "name_family"):
+                value = getattr(self, field)
+                if isinstance(value, str) and value.strip().upper() == "NONE":
+                    setattr(self, field, None)
+                    if update_fields is not None:
+                        update_fields.add(field)
+
+        super().save(*args, **kwargs)
+
+        if not sync_names or self.jhe_user_id is None:
+            return
+
+        user = self.jhe_user
+        changed_fields = []
+        for practitioner_field, user_field in (
+            ("name_given", "first_name"),
+            ("name_family", "last_name"),
+        ):
+            name = getattr(self, practitioner_field) or ""
+            if getattr(user, user_field) != name:
+                setattr(user, user_field, name)
+                changed_fields.append(user_field)
+
+        if changed_fields:
+            user.save(update_fields=changed_fields)
 
     def save_setting(self, key, value):
         self.settings[key] = value
