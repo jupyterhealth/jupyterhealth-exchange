@@ -185,8 +185,6 @@ def test_create_invalid(superuser, organization):
     )
     assert r.status_code == 400
 
-
-
 def test_update_practitioner_name_clears_legacy_none_values(superuser):
     user, practitioner = _make_practitioner("legacy-none-prac@example.org")
 
